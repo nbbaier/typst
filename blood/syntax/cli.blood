@@ -1,0 +1,30 @@
+// Command line for the parser port:
+//
+//   blood run -- dump <markup|code|math> <file>   print a file's tree
+//   blood run -- corpus <corpus.bin> [verbose]    compare against the oracle
+namespace typst.syntax.cli
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() == 3 && args[0] == "dump" {
+        let text = std.sys.Fs.read_text(args[2])?
+        std.sys.Stdio.write_out(typst.syntax.dump(parse_as(args[1], text)))?
+    } else if args.len() >= 2 && args[0] == "corpus" {
+        let data = std.sys.Fs.read(args[1])?
+        let report = typst.syntax.corpus.compare(data, args.len() > 2)?
+        std.sys.Stdio.write_out(report.log)?
+        std.sys.Stdio.write_out("cases=${report.cases} trees=${report.trees} matched=${report.matched} mismatched=${report.mismatched} grapheme_mismatches=${report.grapheme_mismatches}\n")?
+    } else {
+        std.sys.Stdio.write_out("usage: dump <markup|code|math> <file> | corpus <corpus.bin> [verbose]\n")?
+    }
+}
+
+priv fn parse_as(mode: str, text: str) -> typst.syntax.Node {
+    if mode == "code" {
+        typst.syntax.parse_code(text)
+    } else if mode == "math" {
+        typst.syntax.parse_math(text)
+    } else {
+        typst.syntax.parse(text)
+    }
+}

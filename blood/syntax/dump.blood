@@ -1,0 +1,118 @@
+// A canonical text form of a syntax tree and its diagnostics.
+//
+// The Rust oracle in `../oracle` prints the same form from `typst-syntax`, so
+// that the two parsers can be compared byte for byte:
+//
+//   <depth spaces><Kind> <len>              inner node
+//   <depth spaces><Kind> "<text>"           leaf or error node
+//   E <start>..<end> "<message>"            error (after the tree)
+//   W <start>..<end> "<message>"            warning (after all errors)
+//    H[ <start>..<end>] "<hint>"            hint of the preceding diagnostic
+namespace typst.syntax
+
+/// Dump a tree and its diagnostics.
+pub fn dump(root: Node) -> str {
+    let out: str = ""
+    dump_tree(root, 0, mut out)
+    let warnings: str = ""
+    dump_diagnostics(root, 0, mut out, mut warnings)
+    out.push(warnings)
+    out
+}
+
+priv fn dump_tree(node: Node, depth: u64, mut out: str) {
+    for _ in 0..depth { out.push(" ") }
+    out.push(node.kind.ident())
+    out.push(" ")
+    if node.inner {
+        std.text.push_u64(mut out, node.len)
+        out.push("\n")
+        for child in node.children { dump_tree(child, depth + 1, mut out) }
+    } else {
+        push_escaped(mut out, node.text)
+        out.push("\n")
+    }
+}
+
+/// Append the diagnostics of the node at `offset`, in the order of the Rust
+/// `SyntaxNode::errors_and_warnings`: pre-order, the newest warning of a node
+/// first.
+priv fn dump_diagnostics(node: Node, offset: u64, mut errors: str, mut warnings: str) {
+    let i = node.warnings.len()
+    while i > 0 {
+        i -= 1
+        warnings.push("W")
+        if node.warnings[i].ranged {
+            push_range(mut warnings, offset + node.warnings[i].start, offset + node.warnings[i].end)
+        } else {
+            push_range(mut warnings, offset, offset + node.len)
+        }
+        warnings.push(" ")
+        push_escaped(mut warnings, node.warnings[i].message)
+        warnings.push("\n")
+        push_hints(mut warnings, node.warnings[i].hints, offset)
+    }
+
+    if node.kind == Kind.Error {
+        errors.push("E")
+        push_range(mut errors, offset, offset + node.len)
+        errors.push(" ")
+        push_escaped(mut errors, node.message)
+        errors.push("\n")
+        push_hints(mut errors, node.hints, offset)
+    } else if node.inner {
+        let at = offset
+        for child in node.children {
+            dump_diagnostics(child, at, mut errors, mut warnings)
+            at += child.len
+        }
+    }
+}
+
+priv fn push_hints(mut out: str, hints: Vec<Hint>, offset: u64) {
+    for hint in hints {
+        out.push(" H")
+        if hint.ranged { push_range(mut out, offset + hint.start, offset + hint.end) }
+        out.push(" ")
+        push_escaped(mut out, hint.text)
+        out.push("\n")
+    }
+}
+
+priv fn push_range(mut out: str, start: u64, end: u64) {
+    out.push(" ")
+    std.text.push_u64(mut out, start)
+    out.push("..")
+    std.text.push_u64(mut out, end)
+}
+
+/// Append the text in quotes, with quotes, backslashes and control
+/// characters escaped.
+priv fn push_escaped(mut out: str, text: str) {
+    out.push("\"")
+    // Everything escaped is ASCII, so the runs in between are valid UTF-8.
+    let run: u64 = 0
+    let len = text.len()
+    for i in 0..len {
+        let b = text.byte(i)
+        if b >= 0x20 && b != 0x7f && b != '"' && b != '\\' { continue }
+        if i > run { out.push(text[run..i]) }
+        run = i + 1
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else {
+            out.push("\\x")
+            std.text.push_hex_u64(mut out, b.to_u64(), 2)
+        }
+    }
+    if len > run { out.push(text[run..len]) }
+    out.push("\"")
+}

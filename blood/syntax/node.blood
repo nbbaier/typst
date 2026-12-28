@@ -1,0 +1,145 @@
+// Port of the tree-building half of `crates/typst-syntax/src/node.rs`.
+//
+// The Rust `SyntaxNode` shares subtrees through `Arc` and carries a span.
+// Here a node owns its children and has no span: the parser never assigns
+// one, and positions are recomputed from lengths where they are needed.
+namespace typst.syntax
+
+/// A hint on an error or warning, optionally targeting a sub-range of the
+/// node's text (relative to the node's start).
+pub struct Hint {
+    text: str
+    ranged: bool = false
+    start: u64 = 0
+    end: u64 = 0
+}
+
+/// A warning attached to a node, optionally targeting a sub-range of the
+/// node's text (relative to the node's start).
+pub struct Warning {
+    message: str
+    ranged: bool = false
+    start: u64 = 0
+    end: u64 = 0
+    hints: Vec<Hint> = []
+}
+
+/// A node in the untyped syntax tree.
+///
+/// One of three shapes, told apart by `inner` and `kind`:
+/// - a leaf: `kind` and `text`;
+/// - an inner node: `kind`, `len` and `children`;
+/// - an error (`kind == Kind.Error`): `text`, `message` and `hints`.
+pub struct Node {
+    kind: Kind
+    /// The source text of a leaf or error node. Empty for inner nodes.
+    text: str = ""
+    /// The byte length of the node in the source text.
+    len: u64 = 0
+    inner: bool = false
+    children: Vec<Node> = []
+    /// The error message, for error nodes.
+    message: str = ""
+    /// The hints of an error node.
+    hints: Vec<Hint> = []
+    /// Warnings wrapped around this node, innermost first.
+    warnings: Vec<Warning> = []
+}
+
+/// Create a new leaf node.
+pub fn Node.leaf(kind: Kind, text: view str) -> Node {
+    Node { kind, text: text.to_owned(), len: text.len() }
+}
+
+/// Create a new inner node with children.
+pub fn Node.inner(kind: Kind, move children: Vec<Node>) -> Node {
+    let len: u64 = 0
+    for child in children { len += child.len }
+    Node { kind, len, inner: true, children: move children }
+}
+
+/// Create a new error node with a user-presentable message for the given
+/// text. Note that the message is the first argument, and the text causing
+/// the error is the second argument.
+pub fn Node.error(message: view str, text: view str) -> Node {
+    Node { kind: Kind.Error, text: text.to_owned(), len: text.len(), message: message.to_owned() }
+}
+
+/// Return `true` if the length is 0.
+pub fn Node.is_empty(n: Node) -> bool { n.len == 0 }
+
+/// Add a warning message to an existing node.
+pub fn Node.warn(mut n: Node, message: view str) {
+    n.warnings.push(Warning { message: message.to_owned() })
+}
+
+/// Add a warning around this node at a particular sub-range of its text.
+pub fn Node.warn_at(mut n: Node, start: u64, end: u64, message: view str) {
+    assert start < end && end <= n.len
+    n.warnings.push(Warning { message: message.to_owned(), ranged: true, start, end })
+}
+
+/// Add a user-presentable hint to an existing error or warning. Traps if
+/// this is not an error or warning.
+pub fn Node.hint(mut n: Node, hint: view str) {
+    n.push_hint(Hint { text: hint.to_owned() })
+}
+
+/// Add a hint to an existing error or warning at a sub-range of the text.
+pub fn Node.hint_at(mut n: Node, start: u64, end: u64, hint: view str) {
+    assert start < end && end <= n.len
+    n.push_hint(Hint { text: hint.to_owned(), ranged: true, start, end })
+}
+
+priv fn Node.push_hint(mut n: Node, move hint: Hint) {
+    let count = n.warnings.len()
+    if count > 0 {
+        // The outermost warning takes the hint, as in the Rust wrapper.
+        n.warnings[count - 1].hints.push(move hint)
+    } else {
+        assert n.kind == Kind.Error
+        n.hints.push(move hint)
+    }
+}
+
+/// Append the full text of the node to `out`.
+pub fn Node.push_full_text(n: Node, mut out: str) {
+    if n.inner {
+        for child in n.children { child.push_full_text(mut out) }
+    } else {
+        out.push(n.text)
+    }
+}
+
+/// Convert the node to another kind.
+///
+/// Traps if trying to convert to or from an error.
+pub fn Node.convert_to_kind(mut n: Node, kind: Kind) {
+    assert kind != Kind.Error && n.kind != Kind.Error
+    n.kind = kind
+}
+
+/// Convert the node to an error, if it isn't already one.
+pub fn Node.convert_to_error(mut n: Node, message: view str) {
+    if n.kind != Kind.Error {
+        let text: str = ""
+        n.push_full_text(mut text)
+        n = Node.error(message, text)
+    }
+}
+
+/// Convert the node to an error stating that the given thing was
+/// expected, but the current kind was found.
+pub fn Node.expected(mut n: Node, expected: str) {
+    let kind = n.kind
+    n.convert_to_error("expected $expected, found ${kind.name()}")
+    if kind.is_keyword() && (expected == "identifier" || expected == "pattern") {
+        let text = n.text.clone()
+        n.hint("keyword `$text` is not allowed as an identifier; try `${text}_` instead")
+    }
+}
+
+/// Convert the node to an error stating it was unexpected.
+pub fn Node.unexpected(mut n: Node) {
+    n.convert_to_error("unexpected ${n.kind.name()}")
+}

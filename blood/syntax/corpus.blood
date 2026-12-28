@@ -1,0 +1,98 @@
+// Differential test against the Rust parser.
+//
+// The oracle (`../oracle`) writes a corpus of source texts, each with the
+// dump of its tree as parsed by `typst-syntax` in markup, code and math mode,
+// and with its grapheme cluster boundaries. `compare` parses every text with
+// this port and checks that the dumps are identical.
+//
+// Corpus layout: a little-endian `u32` case count, then for each case six
+// fields, each a `u32` length followed by that many bytes: name, text,
+// markup dump, code dump, math dump, grapheme boundaries (as decimal byte
+// offsets, each followed by a space).
+namespace typst.syntax.corpus
+
+pub struct Report {
+    cases: u64 = 0
+    trees: u64 = 0
+    matched: u64 = 0
+    mismatched: u64 = 0
+    grapheme_mismatches: u64 = 0
+    log: str = ""
+}
+
+/// The most mismatches that are described in the log.
+const MAX_LOGGED: u64 = 40
+
+pub fn compare(data: Vec<u8>, verbose: bool) -> Report fails { std.Malformed } {
+    let report = Report {}
+    let at: u64 = 0
+    let count = read_u32(data, mut at)
+    for _ in 0..count {
+        let name = read_field(data, mut at)?
+        let text = read_field(data, mut at)?
+        let markup = read_field(data, mut at)?
+        let code = read_field(data, mut at)?
+        let math = read_field(data, mut at)?
+        let graphemes = read_field(data, mut at)?
+        report.cases += 1
+        if verbose { report.log.push("case $name\n") }
+
+        check(mut report, "[markup] $name", typst.syntax.dump(typst.syntax.parse(text)), markup)
+        check(mut report, "[code] $name", typst.syntax.dump(typst.syntax.parse_code(text)), code)
+        check(mut report, "[math] $name", typst.syntax.dump(typst.syntax.parse_math(text)), math)
+
+        if grapheme_boundaries(text) != graphemes {
+            report.grapheme_mismatches += 1
+            if report.grapheme_mismatches <= MAX_LOGGED { report.log.push("GRAPHEMES differ: $name\n") }
+        }
+    }
+    report
+}
+
+/// Count one comparison. `label` names the case in the log on a mismatch.
+priv fn check(mut report: Report, label: str, actual: str, expected: str) {
+    report.trees += 1
+    if actual == expected {
+        report.matched += 1
+        return
+    }
+    report.mismatched += 1
+    if report.mismatched > MAX_LOGGED { return }
+    report.log.push("MISMATCH $label\n")
+
+    // Show the first line that differs.
+    let a = actual.split("\n")
+    let e = expected.split("\n")
+    let i: u64 = 0
+    while i < a.len() && i < e.len() && a[i] == e[i] { i += 1 }
+    let from: u64 = if i >= 3 { i - 3 } else { 0 }
+    for j in from..i { report.log.push("      ${e[j]}\n") }
+    if i < e.len() { report.log.push("  rust  ${e[i]}\n") } else { report.log.push("  rust  <end>\n") }
+    if i < a.len() { report.log.push("  blood ${a[i]}\n") } else { report.log.push("  blood <end>\n") }
+}
+
+/// The byte offsets at which the grapheme clusters of the text start, each
+/// followed by a space.
+pub fn grapheme_boundaries(text: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        std.text.push_u64(mut out, at)
+        out.push(" ")
+        at = typst.syntax.grapheme_end(text, at, text.len())
+    }
+    out
+}
+
+priv fn read_u32(data: Vec<u8>, mut at: u64) -> u64 {
+    let value = data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+    at += 4
+    value
+}
+
+priv fn read_field(data: Vec<u8>, mut at: u64) -> str fails { std.Malformed } {
+    let len = read_u32(data, mut at)
+    let text = std.text.from_utf8_slice(data[at..(at + len)])?
+    at += len
+    text
+}

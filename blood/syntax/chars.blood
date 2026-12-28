@@ -1,0 +1,105 @@
+// Character classes used by the lexer.
+//
+// The Rust lexer takes these from `std`, `unicode-ident`, `unicode-script`
+// and `unicode-math-class`. The tables in `ucd.blood` are generated from
+// those exact crates, so both lexers classify every code point the same.
+namespace typst.syntax
+
+/// Sentinel returned by the scanner when there is no character.
+pub const EOF: u32 = 0x110000
+
+/// Whether `c` lies in one of the inclusive ranges of a flattened table.
+pub fn in_ranges(table: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = table.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < table[mid * 2] {
+            hi = mid
+        } else if c > table[mid * 2 + 1] {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_ascii_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+pub fn is_ascii_alphanumeric(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn is_ascii_hexdigit(c: u32) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+pub fn is_xid_start(c: u32) -> bool {
+    if c < 128 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+    in_ranges(typst.syntax.ucd.XID_START, c)
+}
+
+pub fn is_xid_continue(c: u32) -> bool {
+    if c < 128 { return is_ascii_alphanumeric(c) || c == '_' }
+    in_ranges(typst.syntax.ucd.XID_CONTINUE, c)
+}
+
+/// Rust's `char::is_whitespace`.
+pub fn is_whitespace(c: u32) -> bool {
+    if c < 128 { return c == ' ' || (c >= 9 && c <= 13) }
+    in_ranges(typst.syntax.ucd.WHITESPACE, c)
+}
+
+/// Rust's `char::is_alphabetic`.
+pub fn is_alphabetic(c: u32) -> bool {
+    if c < 128 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+    in_ranges(typst.syntax.ucd.ALPHABETIC, c)
+}
+
+/// Rust's `char::is_numeric`.
+pub fn is_numeric(c: u32) -> bool {
+    if c < 128 { return c >= '0' && c <= '9' }
+    in_ranges(typst.syntax.ucd.NUMERIC, c)
+}
+
+/// Rust's `char::is_alphanumeric`.
+pub fn is_alphanumeric(c: u32) -> bool { is_alphabetic(c) || is_numeric(c) }
+
+/// Whether the character's script is Han, Hiragana, Katakana or Hangul.
+pub fn is_cjk_script(c: u32) -> bool {
+    if c < 128 { return false }
+    in_ranges(typst.syntax.ucd.CJK_SCRIPT, c)
+}
+
+/// Whether Typst's default math class of the character is `Opening`.
+pub fn is_math_opening(c: u32) -> bool { in_ranges(typst.syntax.ucd.MATH_OPENING, c) }
+
+/// Whether Typst's default math class of the character is `Closing`.
+pub fn is_math_closing(c: u32) -> bool { in_ranges(typst.syntax.ucd.MATH_CLOSING, c) }
+
+/// Whether a character is interpreted as a newline by Typst.
+pub fn is_newline(c: u32) -> bool {
+    // Line Feed, Vertical Tab, Form Feed, Carriage Return,
+    // Next Line, Line Separator, Paragraph Separator.
+    (c >= 10 && c <= 13) || c == 0x85 || c == 0x2028 || c == 0x2029
+}
+
+/// Whether a character can start an identifier.
+pub fn is_id_start(c: u32) -> bool { is_xid_start(c) || c == '_' }
+
+/// Whether a character can continue an identifier.
+///
+/// Note that `_` is implicitly included by `is_xid_continue`.
+pub fn is_id_continue(c: u32) -> bool { is_xid_continue(c) || c == '-' }
+
+/// Whether a character can start an identifier in math.
+pub fn is_math_id_start(c: u32) -> bool { is_xid_start(c) }
+
+/// Whether a character can continue an identifier in math.
+pub fn is_math_id_continue(c: u32) -> bool { is_xid_continue(c) && c != '_' }
+
+/// Whether a character can be part of a label literal's name.
+pub fn is_valid_in_label_literal(c: u32) -> bool {
+    is_id_continue(c) || c == ':' || c == '.'
+}

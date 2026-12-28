@@ -1,0 +1,802 @@
+// Port of `crates/typst-syntax/src/kind.rs`.
+namespace typst.syntax
+
+/// A syntactical building block of a Typst file.
+///
+/// Can be created by the lexer or by the parser.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// The end of token stream.
+    End
+    /// An invalid sequence of characters.
+    Error
+    /// A shebang: `#! ...`
+    Shebang
+    /// A line comment: `// ...`.
+    LineComment
+    /// A block comment: `/* ... */`.
+    BlockComment
+    /// The contents of a file or content block.
+    Markup
+    /// Plain text without markup.
+    Text
+    /// Whitespace with no newlines.
+    SpaceNoNewline
+    /// Whitespace with _exactly one_ newline in Markup (more would be a
+    /// `ParBreak`) and _at least one_ newline in Code/Math.
+    SpaceWithNewline
+    /// A forced line break: `\`.
+    Linebreak
+    /// A paragraph break, indicated by contiguous whitespace containing at
+    /// least two newlines. Only produced in Markup.
+    Parbreak
+    /// An escape sequence: `\#`, `\u{1F5FA}`.
+    Escape
+    /// A shorthand for a unicode codepoint. For example, `~` for non-breaking
+    /// space or `-?` for a soft hyphen.
+    Shorthand
+    /// A smart quote: `'` or `"`.
+    SmartQuote
+    /// Strong content: `*Strong*`.
+    Strong
+    /// Emphasized content: `_Emphasized_`.
+    Emph
+    /// Raw text with optional syntax highlighting: `` `...` ``.
+    Raw
+    /// A language tag at the start of raw text: ``typ ``.
+    RawLang
+    /// A raw delimiter consisting of 1 or 3+ backticks: `` ` ``.
+    RawDelim
+    /// A sequence of whitespace to ignore in a raw text: `    `.
+    RawTrimmed
+    /// A hyperlink: `https://typst.org`.
+    Link
+    /// A label: `<intro>`.
+    Label
+    /// A reference: `@target`, `@target[..]`.
+    Ref
+    /// Introduces a reference: `@target`.
+    RefMarker
+    /// A section heading: `= Introduction`.
+    Heading
+    /// Introduces a section heading: `=`, `==`, ...
+    HeadingMarker
+    /// An item in a bullet list: `- ...`.
+    ListItem
+    /// Introduces a list item: `-`.
+    ListMarker
+    /// An item in an enumeration (numbered list): `+ ...` or `1. ...`.
+    EnumItem
+    /// Introduces an enumeration item: `+`, `1.`.
+    EnumMarker
+    /// An item in a term list: `/ Term: Details`.
+    TermItem
+    /// Introduces a term item: `/`.
+    TermMarker
+    /// A mathematical equation: `$x$`, `$ x^2 $`.
+    Equation
+    /// The contents of a mathematical equation: `x^2 + 1`.
+    Math
+    /// A single letter in math, may be exactly one grapheme cluster: `x`, `π`,
+    /// `ℱ`, `ℱ︀`.
+    ///
+    /// Note that `ℱ` and `ℱ︀` are `[U+2131]` and `[U+2131, U+FE00]`
+    /// respectively.
+    ///
+    /// This is always a valid start of an identifier.
+    MathLetter
+    /// A non-letter symbol in math, may be exactly one grapheme cluster: `+`,
+    /// `=`, `∅`, `∅︀`, `🏳️‍🌈`.
+    ///
+    /// Note that `∅` and `∅︀` are `[U+2205]` and `[U+2205, U+FE00]`
+    /// respectively.
+    MathSymbol
+    /// A number in math: `25`, `2.718`.
+    ///
+    /// Will only ever include a single dot between digits, never at the
+    /// start/end.
+    MathNumber
+    /// An identifier in math: `pi`.
+    MathIdent
+    /// A field access in math: `arrow.r.long.double.bar`.
+    MathFieldAccess
+    /// A shorthand for a unicode codepoint in math: `a <= b`.
+    MathShorthand
+    /// An alignment point in math: `&`.
+    MathAlignPoint
+    /// A function call in math: `mat(delim: "[", a, b; ..#($c$,), d)`.
+    MathCall
+    /// Function arguments in math: `(delim: "[", a, b; ..#($c$,), d)`.
+    MathArgs
+    /// An opening delimiter in math: `(`, `{`.
+    ///
+    /// Also wraps the opening double square bracket shorthand: `[|`.
+    MathOpening
+    /// A closing delimiter in math: `)`, `}`.
+    ///
+    /// Also wraps the closing double square bracket shorthand: `|]`.
+    MathClosing
+    /// Matched delimiters in math: `[x + y]`.
+    MathDelimited
+    /// A base with optional attachments in math: `a_1^2`.
+    MathAttach
+    /// Grouped primes in math: `a'''`.
+    MathPrimes
+    /// A fraction in math: `x/2`.
+    MathFrac
+    /// A root in math: `√x`, `∛x` or `∜x`.
+    MathRoot
+    /// A hash that switches into code mode: `#`.
+    Hash
+    /// A left curly brace, starting a code block: `{`.
+    LeftBrace
+    /// A right curly brace, terminating a code block: `}`.
+    RightBrace
+    /// A left square bracket, starting a content block: `[`.
+    LeftBracket
+    /// A right square bracket, terminating a content block: `]`.
+    RightBracket
+    /// A left round parenthesis, starting a grouped expression, collection,
+    /// argument or parameter list: `(`.
+    LeftParen
+    /// A right round parenthesis, terminating a grouped expression, collection,
+    /// argument or parameter list: `)`.
+    RightParen
+    /// A comma separator in a sequence: `,`.
+    Comma
+    /// A semicolon terminating an expression: `;`.
+    Semicolon
+    /// A colon between name/key and value in a dictionary, argument or
+    /// parameter list, or between the term and body of a term list term: `:`.
+    Colon
+    /// The strong text toggle, multiplication operator, and wildcard import
+    /// symbol: `*`.
+    Star
+    /// Toggles emphasized text and indicates a subscript in math: `_`.
+    Underscore
+    /// Starts and ends a mathematical equation: `$`.
+    Dollar
+    /// The unary plus and binary addition operator: `+`.
+    Plus
+    /// The unary negation and binary subtraction operator: `-`.
+    Minus
+    /// The division operator and fraction operator in math: `/`.
+    Slash
+    /// The superscript operator in math: `^`.
+    Hat
+    /// The field access and method call operator: `.`.
+    Dot
+    /// The assignment operator: `=`.
+    Eq
+    /// The equality operator: `==`.
+    EqEq
+    /// The inequality operator: `!=`.
+    ExclEq
+    /// The less-than operator: `<`.
+    Lt
+    /// The less-than or equal operator: `<=`.
+    LtEq
+    /// The greater-than operator: `>`.
+    Gt
+    /// The greater-than or equal operator: `>=`.
+    GtEq
+    /// The add-assign operator: `+=`.
+    PlusEq
+    /// The subtract-assign operator: `-=`.
+    HyphEq
+    /// The multiply-assign operator: `*=`.
+    StarEq
+    /// The divide-assign operator: `/=`.
+    SlashEq
+    /// Indicates a spread or sink: `..`.
+    Dots
+    /// An arrow between a closure's parameters and body: `=>`.
+    Arrow
+    /// A root: `√`, `∛` or `∜`.
+    Root
+    /// An exclamation mark; groups with directly preceding text in math: `!`.
+    Bang
+    /// The `not` operator.
+    Not
+    /// The `and` operator.
+    And
+    /// The `or` operator.
+    Or
+    /// The `none` literal.
+    None
+    /// The `auto` literal.
+    Auto
+    /// The `let` keyword.
+    Let
+    /// The `set` keyword.
+    Set
+    /// The `show` keyword.
+    Show
+    /// The `context` keyword.
+    Context
+    /// The `if` keyword.
+    If
+    /// The `else` keyword.
+    Else
+    /// The `for` keyword.
+    For
+    /// The `in` keyword.
+    In
+    /// The `while` keyword.
+    While
+    /// The `break` keyword.
+    Break
+    /// The `continue` keyword.
+    Continue
+    /// The `return` keyword.
+    Return
+    /// The `import` keyword.
+    Import
+    /// The `include` keyword.
+    Include
+    /// The `as` keyword.
+    As
+    /// The contents of a code block.
+    Code
+    /// An identifier: `it`.
+    Ident
+    /// A boolean: `true`, `false`.
+    Bool
+    /// An integer: `120`.
+    Int
+    /// A floating-point number: `1.2`, `10e-4`.
+    Float
+    /// A decimal number: `1.234d`.
+    Decimal
+    /// A numeric value with a unit: `12pt`, `3cm`, `2em`, `90deg`, `50%`.
+    Numeric
+    /// A quoted string: `"..."`.
+    Str
+    /// A code block: `{ let x = 1; x + 2 }`.
+    CodeBlock
+    /// A content block: `[*Hi* there!]`.
+    ContentBlock
+    /// A grouped expression: `(1 + 2)`.
+    Parenthesized
+    /// An array: `(1, "hi", 12cm)`.
+    Array
+    /// A dictionary: `(thickness: 3pt, dash: "solid")`.
+    Dict
+    /// A named pair: `thickness: 3pt`.
+    Named
+    /// A keyed pair: `"spacy key": true`.
+    Keyed
+    /// A unary operation: `-x`.
+    Unary
+    /// A binary operation: `a + b`.
+    Binary
+    /// A field access: `properties.age`.
+    FieldAccess
+    /// An invocation of a function or method: `f(x, y)`.
+    FuncCall
+    /// A function call's argument list: `(12pt, y)`.
+    Args
+    /// Spread arguments or an argument sink: `..x`.
+    Spread
+    /// A closure: `(x, y) => z`.
+    Closure
+    /// A closure's parameters: `(x, y)`.
+    Params
+    /// A let binding: `let x = 1`.
+    LetBinding
+    /// A set rule: `set text(...)`.
+    SetRule
+    /// A show rule: `show heading: it => emph(it.body)`.
+    ShowRule
+    /// A contextual expression: `context text.lang`.
+    Contextual
+    /// An if-else conditional: `if x { y } else { z }`.
+    Conditional
+    /// A while loop: `while x { y }`.
+    WhileLoop
+    /// A for loop: `for x in y { z }`.
+    ForLoop
+    /// A module import: `import "utils.typ": a, b, c`.
+    ModuleImport
+    /// Items to import from a module: `a, b, c`.
+    ImportItems
+    /// A path to an imported name from a submodule: `a.b.c`.
+    ImportItemPath
+    /// A renamed import item: `a as d`.
+    RenamedImportItem
+    /// A module include: `include "chapter1.typ"`.
+    ModuleInclude
+    /// A break from a loop: `break`.
+    LoopBreak
+    /// A continue in a loop: `continue`.
+    LoopContinue
+    /// A return from a function: `return`, `return x + 1`.
+    FuncReturn
+    /// A destructuring pattern: `(x, _, ..y)`.
+    Destructuring
+    /// A destructuring assignment expression: `(x, y) = (1, 2)`.
+    DestructAssignment
+}
+
+/// The position of the kind in the enum, used as its bit in a `KindSet`.
+pub fn Kind.index(k: Kind) -> u64 {
+    match k {
+        Kind.End => 0
+        Kind.Error => 1
+        Kind.Shebang => 2
+        Kind.LineComment => 3
+        Kind.BlockComment => 4
+        Kind.Markup => 5
+        Kind.Text => 6
+        Kind.SpaceNoNewline => 7
+        Kind.SpaceWithNewline => 8
+        Kind.Linebreak => 9
+        Kind.Parbreak => 10
+        Kind.Escape => 11
+        Kind.Shorthand => 12
+        Kind.SmartQuote => 13
+        Kind.Strong => 14
+        Kind.Emph => 15
+        Kind.Raw => 16
+        Kind.RawLang => 17
+        Kind.RawDelim => 18
+        Kind.RawTrimmed => 19
+        Kind.Link => 20
+        Kind.Label => 21
+        Kind.Ref => 22
+        Kind.RefMarker => 23
+        Kind.Heading => 24
+        Kind.HeadingMarker => 25
+        Kind.ListItem => 26
+        Kind.ListMarker => 27
+        Kind.EnumItem => 28
+        Kind.EnumMarker => 29
+        Kind.TermItem => 30
+        Kind.TermMarker => 31
+        Kind.Equation => 32
+        Kind.Math => 33
+        Kind.MathLetter => 34
+        Kind.MathSymbol => 35
+        Kind.MathNumber => 36
+        Kind.MathIdent => 37
+        Kind.MathFieldAccess => 38
+        Kind.MathShorthand => 39
+        Kind.MathAlignPoint => 40
+        Kind.MathCall => 41
+        Kind.MathArgs => 42
+        Kind.MathOpening => 43
+        Kind.MathClosing => 44
+        Kind.MathDelimited => 45
+        Kind.MathAttach => 46
+        Kind.MathPrimes => 47
+        Kind.MathFrac => 48
+        Kind.MathRoot => 49
+        Kind.Hash => 50
+        Kind.LeftBrace => 51
+        Kind.RightBrace => 52
+        Kind.LeftBracket => 53
+        Kind.RightBracket => 54
+        Kind.LeftParen => 55
+        Kind.RightParen => 56
+        Kind.Comma => 57
+        Kind.Semicolon => 58
+        Kind.Colon => 59
+        Kind.Star => 60
+        Kind.Underscore => 61
+        Kind.Dollar => 62
+        Kind.Plus => 63
+        Kind.Minus => 64
+        Kind.Slash => 65
+        Kind.Hat => 66
+        Kind.Dot => 67
+        Kind.Eq => 68
+        Kind.EqEq => 69
+        Kind.ExclEq => 70
+        Kind.Lt => 71
+        Kind.LtEq => 72
+        Kind.Gt => 73
+        Kind.GtEq => 74
+        Kind.PlusEq => 75
+        Kind.HyphEq => 76
+        Kind.StarEq => 77
+        Kind.SlashEq => 78
+        Kind.Dots => 79
+        Kind.Arrow => 80
+        Kind.Root => 81
+        Kind.Bang => 82
+        Kind.Not => 83
+        Kind.And => 84
+        Kind.Or => 85
+        Kind.None => 86
+        Kind.Auto => 87
+        Kind.Let => 88
+        Kind.Set => 89
+        Kind.Show => 90
+        Kind.Context => 91
+        Kind.If => 92
+        Kind.Else => 93
+        Kind.For => 94
+        Kind.In => 95
+        Kind.While => 96
+        Kind.Break => 97
+        Kind.Continue => 98
+        Kind.Return => 99
+        Kind.Import => 100
+        Kind.Include => 101
+        Kind.As => 102
+        Kind.Code => 103
+        Kind.Ident => 104
+        Kind.Bool => 105
+        Kind.Int => 106
+        Kind.Float => 107
+        Kind.Decimal => 108
+        Kind.Numeric => 109
+        Kind.Str => 110
+        Kind.CodeBlock => 111
+        Kind.ContentBlock => 112
+        Kind.Parenthesized => 113
+        Kind.Array => 114
+        Kind.Dict => 115
+        Kind.Named => 116
+        Kind.Keyed => 117
+        Kind.Unary => 118
+        Kind.Binary => 119
+        Kind.FieldAccess => 120
+        Kind.FuncCall => 121
+        Kind.Args => 122
+        Kind.Spread => 123
+        Kind.Closure => 124
+        Kind.Params => 125
+        Kind.LetBinding => 126
+        Kind.SetRule => 127
+        Kind.ShowRule => 128
+        Kind.Contextual => 129
+        Kind.Conditional => 130
+        Kind.WhileLoop => 131
+        Kind.ForLoop => 132
+        Kind.ModuleImport => 133
+        Kind.ImportItems => 134
+        Kind.ImportItemPath => 135
+        Kind.RenamedImportItem => 136
+        Kind.ModuleInclude => 137
+        Kind.LoopBreak => 138
+        Kind.LoopContinue => 139
+        Kind.FuncReturn => 140
+        Kind.Destructuring => 141
+        Kind.DestructAssignment => 142
+    }
+}
+
+/// The name of the variant, as the Rust `Debug` impl prints it.
+pub fn Kind.ident(k: Kind) -> str {
+    match k {
+        Kind.End => "End"
+        Kind.Error => "Error"
+        Kind.Shebang => "Shebang"
+        Kind.LineComment => "LineComment"
+        Kind.BlockComment => "BlockComment"
+        Kind.Markup => "Markup"
+        Kind.Text => "Text"
+        Kind.SpaceNoNewline => "SpaceNoNewline"
+        Kind.SpaceWithNewline => "SpaceWithNewline"
+        Kind.Linebreak => "Linebreak"
+        Kind.Parbreak => "Parbreak"
+        Kind.Escape => "Escape"
+        Kind.Shorthand => "Shorthand"
+        Kind.SmartQuote => "SmartQuote"
+        Kind.Strong => "Strong"
+        Kind.Emph => "Emph"
+        Kind.Raw => "Raw"
+        Kind.RawLang => "RawLang"
+        Kind.RawDelim => "RawDelim"
+        Kind.RawTrimmed => "RawTrimmed"
+        Kind.Link => "Link"
+        Kind.Label => "Label"
+        Kind.Ref => "Ref"
+        Kind.RefMarker => "RefMarker"
+        Kind.Heading => "Heading"
+        Kind.HeadingMarker => "HeadingMarker"
+        Kind.ListItem => "ListItem"
+        Kind.ListMarker => "ListMarker"
+        Kind.EnumItem => "EnumItem"
+        Kind.EnumMarker => "EnumMarker"
+        Kind.TermItem => "TermItem"
+        Kind.TermMarker => "TermMarker"
+        Kind.Equation => "Equation"
+        Kind.Math => "Math"
+        Kind.MathLetter => "MathLetter"
+        Kind.MathSymbol => "MathSymbol"
+        Kind.MathNumber => "MathNumber"
+        Kind.MathIdent => "MathIdent"
+        Kind.MathFieldAccess => "MathFieldAccess"
+        Kind.MathShorthand => "MathShorthand"
+        Kind.MathAlignPoint => "MathAlignPoint"
+        Kind.MathCall => "MathCall"
+        Kind.MathArgs => "MathArgs"
+        Kind.MathOpening => "MathOpening"
+        Kind.MathClosing => "MathClosing"
+        Kind.MathDelimited => "MathDelimited"
+        Kind.MathAttach => "MathAttach"
+        Kind.MathPrimes => "MathPrimes"
+        Kind.MathFrac => "MathFrac"
+        Kind.MathRoot => "MathRoot"
+        Kind.Hash => "Hash"
+        Kind.LeftBrace => "LeftBrace"
+        Kind.RightBrace => "RightBrace"
+        Kind.LeftBracket => "LeftBracket"
+        Kind.RightBracket => "RightBracket"
+        Kind.LeftParen => "LeftParen"
+        Kind.RightParen => "RightParen"
+        Kind.Comma => "Comma"
+        Kind.Semicolon => "Semicolon"
+        Kind.Colon => "Colon"
+        Kind.Star => "Star"
+        Kind.Underscore => "Underscore"
+        Kind.Dollar => "Dollar"
+        Kind.Plus => "Plus"
+        Kind.Minus => "Minus"
+        Kind.Slash => "Slash"
+        Kind.Hat => "Hat"
+        Kind.Dot => "Dot"
+        Kind.Eq => "Eq"
+        Kind.EqEq => "EqEq"
+        Kind.ExclEq => "ExclEq"
+        Kind.Lt => "Lt"
+        Kind.LtEq => "LtEq"
+        Kind.Gt => "Gt"
+        Kind.GtEq => "GtEq"
+        Kind.PlusEq => "PlusEq"
+        Kind.HyphEq => "HyphEq"
+        Kind.StarEq => "StarEq"
+        Kind.SlashEq => "SlashEq"
+        Kind.Dots => "Dots"
+        Kind.Arrow => "Arrow"
+        Kind.Root => "Root"
+        Kind.Bang => "Bang"
+        Kind.Not => "Not"
+        Kind.And => "And"
+        Kind.Or => "Or"
+        Kind.None => "None"
+        Kind.Auto => "Auto"
+        Kind.Let => "Let"
+        Kind.Set => "Set"
+        Kind.Show => "Show"
+        Kind.Context => "Context"
+        Kind.If => "If"
+        Kind.Else => "Else"
+        Kind.For => "For"
+        Kind.In => "In"
+        Kind.While => "While"
+        Kind.Break => "Break"
+        Kind.Continue => "Continue"
+        Kind.Return => "Return"
+        Kind.Import => "Import"
+        Kind.Include => "Include"
+        Kind.As => "As"
+        Kind.Code => "Code"
+        Kind.Ident => "Ident"
+        Kind.Bool => "Bool"
+        Kind.Int => "Int"
+        Kind.Float => "Float"
+        Kind.Decimal => "Decimal"
+        Kind.Numeric => "Numeric"
+        Kind.Str => "Str"
+        Kind.CodeBlock => "CodeBlock"
+        Kind.ContentBlock => "ContentBlock"
+        Kind.Parenthesized => "Parenthesized"
+        Kind.Array => "Array"
+        Kind.Dict => "Dict"
+        Kind.Named => "Named"
+        Kind.Keyed => "Keyed"
+        Kind.Unary => "Unary"
+        Kind.Binary => "Binary"
+        Kind.FieldAccess => "FieldAccess"
+        Kind.FuncCall => "FuncCall"
+        Kind.Args => "Args"
+        Kind.Spread => "Spread"
+        Kind.Closure => "Closure"
+        Kind.Params => "Params"
+        Kind.LetBinding => "LetBinding"
+        Kind.SetRule => "SetRule"
+        Kind.ShowRule => "ShowRule"
+        Kind.Contextual => "Contextual"
+        Kind.Conditional => "Conditional"
+        Kind.WhileLoop => "WhileLoop"
+        Kind.ForLoop => "ForLoop"
+        Kind.ModuleImport => "ModuleImport"
+        Kind.ImportItems => "ImportItems"
+        Kind.ImportItemPath => "ImportItemPath"
+        Kind.RenamedImportItem => "RenamedImportItem"
+        Kind.ModuleInclude => "ModuleInclude"
+        Kind.LoopBreak => "LoopBreak"
+        Kind.LoopContinue => "LoopContinue"
+        Kind.FuncReturn => "FuncReturn"
+        Kind.Destructuring => "Destructuring"
+        Kind.DestructAssignment => "DestructAssignment"
+    }
+}
+
+/// A human-readable name for the kind.
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        Kind.End => "end of tokens"
+        Kind.Error => "syntax error"
+        Kind.Shebang => "shebang"
+        Kind.LineComment => "line comment"
+        Kind.BlockComment => "block comment"
+        Kind.Markup => "markup"
+        Kind.Text => "text"
+        Kind.SpaceNoNewline => "space"
+        Kind.SpaceWithNewline => "space"
+        Kind.Linebreak => "line break"
+        Kind.Parbreak => "paragraph break"
+        Kind.Escape => "escape sequence"
+        Kind.Shorthand => "shorthand"
+        Kind.SmartQuote => "smart quote"
+        Kind.Strong => "strong content"
+        Kind.Emph => "emphasized content"
+        Kind.Raw => "raw block"
+        Kind.RawLang => "raw language tag"
+        Kind.RawDelim => "raw delimiter"
+        Kind.RawTrimmed => "raw trimmed"
+        Kind.Link => "link"
+        Kind.Label => "label"
+        Kind.Ref => "reference"
+        Kind.RefMarker => "reference marker"
+        Kind.Heading => "heading"
+        Kind.HeadingMarker => "heading marker"
+        Kind.ListItem => "list item"
+        Kind.ListMarker => "list marker"
+        Kind.EnumItem => "enum item"
+        Kind.EnumMarker => "enum marker"
+        Kind.TermItem => "term list item"
+        Kind.TermMarker => "term marker"
+        Kind.Equation => "equation"
+        Kind.Math => "math"
+        Kind.MathLetter => "math letter"
+        Kind.MathSymbol => "math symbol"
+        Kind.MathNumber => "math number"
+        Kind.MathIdent => "math identifier"
+        Kind.MathFieldAccess => "math field access"
+        Kind.MathShorthand => "math shorthand"
+        Kind.MathAlignPoint => "math alignment point"
+        Kind.MathCall => "math function call"
+        Kind.MathArgs => "math call arguments"
+        Kind.MathOpening => "math opening delimiter"
+        Kind.MathClosing => "math closing delimiter"
+        Kind.MathDelimited => "delimited math"
+        Kind.MathAttach => "math attachments"
+        Kind.MathPrimes => "math primes"
+        Kind.MathFrac => "math fraction"
+        Kind.MathRoot => "math root"
+        Kind.Hash => "hash"
+        Kind.LeftBrace => "opening brace"
+        Kind.RightBrace => "closing brace"
+        Kind.LeftBracket => "opening bracket"
+        Kind.RightBracket => "closing bracket"
+        Kind.LeftParen => "opening paren"
+        Kind.RightParen => "closing paren"
+        Kind.Comma => "comma"
+        Kind.Semicolon => "semicolon"
+        Kind.Colon => "colon"
+        Kind.Star => "star"
+        Kind.Underscore => "underscore"
+        Kind.Dollar => "dollar sign"
+        Kind.Plus => "plus"
+        Kind.Minus => "minus"
+        Kind.Slash => "slash"
+        Kind.Hat => "hat"
+        Kind.Dot => "dot"
+        Kind.Eq => "equals sign"
+        Kind.EqEq => "equality operator"
+        Kind.ExclEq => "inequality operator"
+        Kind.Lt => "less-than operator"
+        Kind.LtEq => "less-than or equal operator"
+        Kind.Gt => "greater-than operator"
+        Kind.GtEq => "greater-than or equal operator"
+        Kind.PlusEq => "add-assign operator"
+        Kind.HyphEq => "subtract-assign operator"
+        Kind.StarEq => "multiply-assign operator"
+        Kind.SlashEq => "divide-assign operator"
+        Kind.Dots => "dots"
+        Kind.Arrow => "arrow"
+        Kind.Root => "root"
+        Kind.Bang => "exclamation mark"
+        Kind.Not => "operator `not`"
+        Kind.And => "operator `and`"
+        Kind.Or => "operator `or`"
+        Kind.None => "`none`"
+        Kind.Auto => "`auto`"
+        Kind.Let => "keyword `let`"
+        Kind.Set => "keyword `set`"
+        Kind.Show => "keyword `show`"
+        Kind.Context => "keyword `context`"
+        Kind.If => "keyword `if`"
+        Kind.Else => "keyword `else`"
+        Kind.For => "keyword `for`"
+        Kind.In => "keyword `in`"
+        Kind.While => "keyword `while`"
+        Kind.Break => "keyword `break`"
+        Kind.Continue => "keyword `continue`"
+        Kind.Return => "keyword `return`"
+        Kind.Import => "keyword `import`"
+        Kind.Include => "keyword `include`"
+        Kind.As => "keyword `as`"
+        Kind.Code => "code"
+        Kind.Ident => "identifier"
+        Kind.Bool => "boolean"
+        Kind.Int => "integer"
+        Kind.Float => "float"
+        Kind.Decimal => "decimal"
+        Kind.Numeric => "numeric value"
+        Kind.Str => "string"
+        Kind.CodeBlock => "code block"
+        Kind.ContentBlock => "content block"
+        Kind.Parenthesized => "group"
+        Kind.Array => "array"
+        Kind.Dict => "dictionary"
+        Kind.Named => "named pair"
+        Kind.Keyed => "keyed pair"
+        Kind.Unary => "unary expression"
+        Kind.Binary => "binary expression"
+        Kind.FieldAccess => "field access"
+        Kind.FuncCall => "function call"
+        Kind.Args => "call arguments"
+        Kind.Spread => "spread"
+        Kind.Closure => "closure"
+        Kind.Params => "closure parameters"
+        Kind.LetBinding => "`let` expression"
+        Kind.SetRule => "`set` expression"
+        Kind.ShowRule => "`show` expression"
+        Kind.Contextual => "`context` expression"
+        Kind.Conditional => "`if` expression"
+        Kind.WhileLoop => "while-loop expression"
+        Kind.ForLoop => "for-loop expression"
+        Kind.ModuleImport => "`import` expression"
+        Kind.ImportItems => "import items"
+        Kind.ImportItemPath => "imported item path"
+        Kind.RenamedImportItem => "renamed import item"
+        Kind.ModuleInclude => "`include` expression"
+        Kind.LoopBreak => "`break` expression"
+        Kind.LoopContinue => "`continue` expression"
+        Kind.FuncReturn => "`return` expression"
+        Kind.Destructuring => "destructuring pattern"
+        Kind.DestructAssignment => "destructuring assignment expression"
+    }
+}
+
+/// Is this a bracket, brace, or parenthesis?
+pub fn Kind.is_grouping(k: Kind) -> bool {
+    match k {
+        Kind.LeftBracket | Kind.LeftBrace | Kind.LeftParen | Kind.RightBracket | Kind.RightBrace | Kind.RightParen => true
+        _ => false
+    }
+}
+
+/// Does this node terminate a preceding expression?
+pub fn Kind.is_terminator(k: Kind) -> bool {
+    match k {
+        Kind.End | Kind.Semicolon | Kind.RightBrace | Kind.RightParen | Kind.RightBracket => true
+        _ => false
+    }
+}
+
+/// Is this node a keyword?
+pub fn Kind.is_keyword(k: Kind) -> bool {
+    match k {
+        Kind.Not | Kind.And | Kind.Or | Kind.None | Kind.Auto | Kind.Let | Kind.Set | Kind.Show | Kind.Context | Kind.If | Kind.Else | Kind.For | Kind.In | Kind.While | Kind.Break | Kind.Continue | Kind.Return | Kind.Import | Kind.Include | Kind.As => true
+        _ => false
+    }
+}
+
+/// Whether this kind of node is automatically skipped by the parser in
+/// code and math mode.
+pub fn Kind.is_trivia(k: Kind) -> bool {
+    match k {
+        Kind.Shebang | Kind.LineComment | Kind.BlockComment | Kind.SpaceNoNewline | Kind.SpaceWithNewline | Kind.Parbreak => true
+        _ => false
+    }
+}
+
+/// Whether this is an error.
+pub fn Kind.is_error(k: Kind) -> bool { k == Kind.Error }

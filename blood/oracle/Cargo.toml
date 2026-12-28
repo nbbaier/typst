@@ -1,0 +1,17 @@
+[package]
+name = "typst-blood-oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Reference dumps from the Rust parser for checking the Blood port"
+
+# Standalone: not a member of the main Typst workspace.
+[workspace]
+
+[dependencies]
+typst-syntax = { path = "../../crates/typst-syntax" }
+typst-utils = { path = "../../crates/typst-utils" }
+unicode-ident = "1"
+unicode-math-class = "0.1"
+unicode-script = "0.5"
+unicode-segmentation = "1"
