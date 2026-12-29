@@ -97,10 +97,16 @@ pub fn is_cjk_script(c: u32) -> bool {
 }
 
 /// Whether Typst's default math class of the character is `Opening`.
-pub fn is_math_opening(c: u32) -> bool { in_ranges(typst.syntax.ucd.MATH_OPENING, c) }
+pub fn is_math_opening(c: u32) -> bool {
+    if c < 128 { return c == '(' || c == '[' || c == '{' }
+    in_ranges(typst.syntax.ucd.MATH_OPENING, c)
+}
 
 /// Whether Typst's default math class of the character is `Closing`.
-pub fn is_math_closing(c: u32) -> bool { in_ranges(typst.syntax.ucd.MATH_CLOSING, c) }
+pub fn is_math_closing(c: u32) -> bool {
+    if c < 128 { return c == ')' || c == ']' || c == '}' }
+    in_ranges(typst.syntax.ucd.MATH_CLOSING, c)
+}
 
 /// Whether a character is interpreted as a newline by Typst.
 pub fn is_newline(c: u32) -> bool {

@@ -24,26 +24,36 @@ pub struct Warning {
     hints: Vec<Hint> = []
 }
 
-/// A node in the untyped syntax tree.
-///
-/// One of three shapes, told apart by `inner` and `kind`:
-/// - a leaf: `kind` and `text`;
-/// - an inner node: `kind`, `len` and `children`;
-/// - an error (`kind == Kind.Error`): `text`, `message` and `hints`.
-pub struct Node {
-    kind: Kind
-    /// The source text of a leaf or error node. Empty for inner nodes.
-    text: str = ""
-    /// The byte length of the node in the source text.
-    len: u64 = 0
-    inner: bool = false
-    children: Vec<Node> = []
+/// What only a few nodes have: the message and hints of an error, and
+/// warnings.
+pub struct Problems {
     /// The error message, for error nodes.
     message: str = ""
     /// The hints of an error node.
     hints: Vec<Hint> = []
     /// Warnings wrapped around this node, innermost first.
     warnings: Vec<Warning> = []
+}
+
+/// A node in the untyped syntax tree.
+///
+/// One of three shapes, told apart by `inner` and `kind`:
+/// - a leaf: `kind` and `text`;
+/// - an inner node: `kind`, `len` and `children`;
+/// - an error (`kind == Kind.Error`): `text`, and a message and hints in
+///   `problems`.
+pub struct Node {
+    kind: Kind
+    inner: bool = false
+    /// The byte length of the node in the source text.
+    len: u64 = 0
+    /// The source text of a leaf or error node. Empty for inner nodes.
+    text: str = ""
+    children: Vec<Node> = []
+    /// Set for an error node or a node with warnings. Boxed because the
+    /// parser moves nodes around a lot, and nearly all of them have no
+    /// problems.
+    problems: Option<Box<Problems>> = .None
 }
 
 /// Create a new leaf node.
@@ -62,7 +72,7 @@ pub fn Node.inner(kind: Kind, move children: Vec<Node>) -> Node {
 /// text. Note that the message is the first argument, and the text causing
 /// the error is the second argument.
 pub fn Node.error(message: view str, text: view str) -> Node {
-    Node { kind: Kind.Error, text: text.to_owned(), len: text.len(), message: message.to_owned() }
+    Node { kind: Kind.Error, text: text.to_owned(), len: text.len(), problems: .Some(Box.new(Problems { message: message.to_owned() })) }
 }
 
 /// Return `true` if the length is 0.
@@ -70,13 +80,13 @@ pub fn Node.is_empty(n: Node) -> bool { n.len == 0 }
 
 /// Add a warning message to an existing node.
 pub fn Node.warn(mut n: Node, message: view str) {
-    n.warnings.push(Warning { message: message.to_owned() })
+    n.push_warning(Warning { message: message.to_owned() })
 }
 
 /// Add a warning around this node at a particular sub-range of its text.
 pub fn Node.warn_at(mut n: Node, start: u64, end: u64, message: view str) {
     assert start < end && end <= n.len
-    n.warnings.push(Warning { message: message.to_owned(), ranged: true, start, end })
+    n.push_warning(Warning { message: message.to_owned(), ranged: true, start, end })
 }
 
 /// Add a user-presentable hint to an existing error or warning. Traps if
@@ -91,14 +101,34 @@ pub fn Node.hint_at(mut n: Node, start: u64, end: u64, hint: view str) {
     n.push_hint(Hint { text: hint.to_owned(), ranged: true, start, end })
 }
 
+priv fn Node.push_warning(mut n: Node, move warning: Warning) {
+    let problems = n.take_problems()
+    problems.warnings.push(move warning)
+    n.problems = .Some(Box.new(move problems))
+}
+
 priv fn Node.push_hint(mut n: Node, move hint: Hint) {
-    let count = n.warnings.len()
+    assert n.problems.is_some()
+    let problems = n.take_problems()
+    let count = problems.warnings.len()
     if count > 0 {
         // The outermost warning takes the hint, as in the Rust wrapper.
-        n.warnings[count - 1].hints.push(move hint)
+        problems.warnings[count - 1].hints.push(move hint)
     } else {
         assert n.kind == Kind.Error
-        n.hints.push(move hint)
+        problems.hints.push(move hint)
+    }
+    n.problems = .Some(Box.new(move problems))
+}
+
+/// Move the node's problems out, leaving it without any.
+priv fn Node.take_problems(mut n: Node) -> Problems {
+    match std.mem.replace(mut n.problems, .None) {
+        .Some(boxed) => {
+            let owned = move boxed
+            owned.take()
+        }
+        .None => Problems {}
     }
 }
 

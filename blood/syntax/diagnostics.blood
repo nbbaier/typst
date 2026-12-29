@@ -40,17 +40,22 @@ pub fn diagnostics(root: Node) -> Diagnostics {
 }
 
 priv fn collect_diagnostics(node: Node, offset: u64, mut out: Diagnostics) {
-    let i = node.warnings.len()
-    while i > 0 {
-        i -= 1
-        let start = if node.warnings[i].ranged { offset + node.warnings[i].start } else { offset }
-        let end = if node.warnings[i].ranged { offset + node.warnings[i].end } else { offset + node.len }
-        out.warnings.push(Diagnostic { error: false, start, end, message: node.warnings[i].message.clone(), hints: absolute_hints(node.warnings[i].hints, offset) })
+    if node.problems is .Some(boxed) {
+        let problems = boxed.view()
+        let i = problems.warnings.len()
+        while i > 0 {
+            i -= 1
+            let ranged = problems.warnings[i].ranged
+            let start = if ranged { offset + problems.warnings[i].start } else { offset }
+            let end = if ranged { offset + problems.warnings[i].end } else { offset + node.len }
+            out.warnings.push(Diagnostic { error: false, start, end, message: problems.warnings[i].message.clone(), hints: absolute_hints(problems.warnings[i].hints, offset) })
+        }
+        if node.kind == Kind.Error {
+            out.errors.push(Diagnostic { error: true, start: offset, end: offset + node.len, message: problems.message.clone(), hints: absolute_hints(problems.hints, offset) })
+        }
     }
 
-    if node.kind == Kind.Error {
-        out.errors.push(Diagnostic { error: true, start: offset, end: offset + node.len, message: node.message.clone(), hints: absolute_hints(node.hints, offset) })
-    } else if node.inner {
+    if node.inner {
         let at = offset
         for child in node.children {
             collect_diagnostics(child, at, mut out)

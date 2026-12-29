@@ -54,6 +54,9 @@ priv fn is_incb_linker(c: u32) -> bool {
 /// text started there.
 pub fn grapheme_end(text: str, from: u64, to: u64) -> u64 {
     if from >= to { return to }
+    // Two ASCII characters always form two clusters, except CR LF: no ASCII
+    // character extends or joins another.
+    if from + 1 < to && text.byte(from) < 0x80 && text.byte(from + 1) < 0x80 && text.byte(from) != '\r' { return from + 1 }
     let first = char_at(text, from)
     let at = from + first.len
     let before = grapheme_cat(first.c)

@@ -172,6 +172,27 @@ priv fn Lexer.eat_while_fn(mut l: Lexer, pred: fn(u32) -> bool) -> u64 {
     l.pos - start
 }
 
+/// `eat_while_fn(is_id_continue)` without the indirect call: identifiers are
+/// the most common token in code.
+priv fn Lexer.eat_id_continue(mut l: Lexer) {
+    while l.pos < l.limit {
+        let d = char_at(l.text, l.pos)
+        if !is_id_continue(d.c) { break }
+        l.pos += d.len
+    }
+}
+
+/// `eat_while_fn(is_math_id_continue)` without the indirect call.
+priv fn Lexer.eat_math_id_continue(mut l: Lexer) -> u64 {
+    let start = l.pos
+    while l.pos < l.limit {
+        let d = char_at(l.text, l.pos)
+        if !is_math_id_continue(d.c) { break }
+        l.pos += d.len
+    }
+    l.pos - start
+}
+
 priv fn Lexer.eat_while_char(mut l: Lexer, c: u32) {
     while l.peek() == c { let _ = l.eat() }
 }
@@ -243,8 +264,11 @@ pub fn Lexer.next(mut l: Lexer) -> Node {
             Mode.Markup => kind = l.markup(start, c)
             Mode.Math => {
                 let token = l.math(start, c)
-                if token.node is .Some(node) { return node.clone() }
                 kind = token.kind
+                match move token.node {
+                    .Some(node) => return node
+                    .None => {}
+                }
             }
             Mode.Code => kind = l.code(start, c)
         }
@@ -375,7 +399,7 @@ priv fn Lexer.raw(mut l: Lexer) -> Node {
         if future_tag_len > 0 {
             l.pos = tag_start
             if l.eat_if_fn(is_id_start) {
-                let _ = l.eat_while_fn(is_id_continue)
+                l.eat_id_continue()
                 has_tag = true
                 tag = Range { a: tag_start, b: l.pos }
             }
@@ -610,7 +634,35 @@ priv fn add_raw_warnings(mut raw: Node, backticks: u64, has_future: bool, future
 // Markup
 // ---------------------------------------------------------------------------
 
+/// The ASCII characters that can start something other than text in markup,
+/// as a bit set like `TEXT_STOP_LO` and `TEXT_STOP_HI`: the digits and
+/// `\ h < @ . - * _ # [ ] ' " $ ~ : = + /`.
+const MARKUP_SPECIAL_LO: u64 = 0x37ffec9c00000000
+const MARKUP_SPECIAL_HI: u64 = 0x40000100b8000001
+
+/// Whether `Lexer.markup` has a case for the character. If not, a token that
+/// starts with it is text.
+priv fn is_markup_special(c: u32) -> bool {
+    if c < 64 { return ((MARKUP_SPECIAL_LO >> c.to_u64()) & 1) == 1 }
+    c < 128 && ((MARKUP_SPECIAL_HI >> (c.to_u64() - 64)) & 1) == 1
+}
+
+test "the markup-special bit set holds exactly the characters markup has cases for" {
+    let special: str = "\\h<@.-*_#[]'\"$$~:=+/0123456789"
+    for c in 0..128 {
+        let listed = false
+        for i in 0..special.len() {
+            if special.byte(i).to_u64() == c { listed = true }
+        }
+        assert is_markup_special(c.to_u32()) == listed
+    }
+    assert !is_markup_special(0xe9) && !is_markup_special(0x2212) && !is_markup_special(EOF)
+}
+
 priv fn Lexer.markup(mut l: Lexer, start: u64, c: u32) -> Kind {
+    // Most tokens are text, which none of the cases below applies to.
+    if !is_markup_special(c) { return l.text() }
+
     if c == '\\' { return l.backslash() }
     if c == 'h' && l.eat_if_str("ttp://") { return l.link() }
     if c == 'h' && l.eat_if_str("ttps://") { return l.link() }
@@ -753,15 +805,44 @@ priv fn Lexer.label(mut l: Lexer) -> Kind {
     Kind.Label
 }
 
+/// The ASCII characters that end a run of plain text in markup, as a bit
+/// set: whitespace and `\ / [ ] ~ - . ' " * _ : h ` $ < > @ #`. Bit `c` of
+/// `TEXT_STOP_LO` is for character `c`, bit `c - 64` of `TEXT_STOP_HI` for
+/// the characters from 64 on.
+const TEXT_STOP_LO: u64 = 0x5400e49d00003e00
+const TEXT_STOP_HI: u64 = 0x40000101b8000001
+
 /// Whether a character ends a run of plain text in markup.
 priv fn is_text_stop(c: u32) -> bool {
-    if c >= 128 { return is_whitespace(c) }
-    c == ' ' || (c >= 9 && c <= 13) || c == '\\' || c == '/' || c == '[' || c == ']' || c == '~' || c == '-' || c == '.' || c == '\'' || c == '"' || c == '*' || c == '_' || c == ':' || c == 'h' || c == '`' || c == '$' || c == '<' || c == '>' || c == '@' || c == '#'
+    if c < 64 { return ((TEXT_STOP_LO >> c.to_u64()) & 1) == 1 }
+    if c < 128 { return ((TEXT_STOP_HI >> (c.to_u64() - 64)) & 1) == 1 }
+    is_whitespace(c)
+}
+
+test "the text-stop bit set holds exactly the characters that end text" {
+    let stops: str = " \t\n\u{b}\u{c}\r\\/[]~-.'\"*_:h`$$<>@#"
+    for c in 0..128 {
+        let listed = false
+        for i in 0..stops.len() {
+            if stops.byte(i).to_u64() == c { listed = true }
+        }
+        assert is_text_stop(c.to_u32()) == listed
+    }
+    assert is_text_stop(0xa0) && is_text_stop(0x3000) && !is_text_stop(0xe9) && !is_text_stop(EOF)
+}
+
+/// Eat up to the next character that ends a run of plain text.
+priv fn Lexer.eat_until_text_stop(mut l: Lexer) {
+    while l.pos < l.limit {
+        let d = char_at(l.text, l.pos)
+        if is_text_stop(d.c) { break }
+        l.pos += d.len
+    }
 }
 
 priv fn Lexer.text(mut l: Lexer) -> Kind {
     while true {
-        l.eat_until_fn(is_text_stop)
+        l.eat_until_text_stop()
 
         // Continue with the same text node if the thing would become text
         // anyway.
@@ -812,6 +893,10 @@ priv fn Lexer.space_or_end(l: Lexer) -> bool {
 priv fn plain(kind: Kind) -> MathToken { MathToken { kind, node: .None } }
 
 priv fn Lexer.math(mut l: Lexer, start: u64, c: u32) -> MathToken {
+    // Most tokens start with a letter or a digit, which none of the cases
+    // for punctuation applies to.
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_ascii_digit(c) { return l.math_word(start, c) }
+
     if c == '\\' { return plain(l.backslash()) }
     if c == '"' { return plain(l.string()) }
 
@@ -887,6 +972,11 @@ priv fn Lexer.math(mut l: Lexer, start: u64, c: u32) -> MathToken {
     if is_math_opening(c) { return plain(Kind.MathOpening) }
     if is_math_closing(c) { return plain(Kind.MathClosing) }
 
+    l.math_word(start, c)
+}
+
+/// A number, an identifier, a single letter or a symbol in math.
+priv fn Lexer.math_word(mut l: Lexer, start: u64, c: u32) -> MathToken {
     // Numbers.
     if is_numeric(c) {
         let _ = l.eat_while_fn(is_numeric)
@@ -901,7 +991,7 @@ priv fn Lexer.math(mut l: Lexer, start: u64, c: u32) -> MathToken {
     let char_len = l.pos - start
     // First get the length of an entire identifier and of the initial
     // grapheme. Also move the cursor forward to match the identifier.
-    let identifier_len: u64 = if is_math_id_start(c) { char_len + l.eat_while_fn(is_math_id_continue) } else { 0 }
+    let identifier_len: u64 = if is_math_id_start(c) { char_len + l.eat_math_id_continue() } else { 0 }
     let single_grapheme_len = grapheme_end(l.text, start, l.limit) - start
 
     // Determine the syntax kind by comparing lengths:
@@ -934,7 +1024,7 @@ priv fn Lexer.math_ident_or_field(mut l: Lexer, start: u64) -> MathToken {
     while l.scout(1) != EOF && is_math_id_start(l.scout(1)) && l.eat_if_char('.') {
         let ident_start = l.pos
         let _ = l.eat()
-        let _ = l.eat_while_fn(is_math_id_continue)
+        let _ = l.eat_math_id_continue()
         kind = Kind.MathFieldAccess
         let children: Vec<Node> = []
         children.push(move node)
@@ -950,7 +1040,7 @@ pub fn Lexer.maybe_math_named_arg(mut l: Lexer, start: u64) -> Option<Node> {
     let cursor = l.pos
     l.pos = start
     if l.eat_if_fn(is_id_start) {
-        let _ = l.eat_while_fn(is_id_continue)
+        l.eat_id_continue()
         // Check that a colon directly follows the identifier, and not the
         // `:=` or `::=` math shorthands.
         if l.at_char(':') && !l.at_str(":=") && !l.at_str("::=") {
@@ -991,6 +1081,10 @@ pub fn Lexer.maybe_math_spread_arg(mut l: Lexer, start: u64) -> Option<Node> {
 // ---------------------------------------------------------------------------
 
 priv fn Lexer.code(mut l: Lexer, start: u64, c: u32) -> Kind {
+    // Most tokens are identifiers and keywords. None of the cases before
+    // the one for identifiers applies to a letter or an underscore.
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' { return l.ident(start) }
+
     if c == '<' && l.at_fn(is_id_continue) { return l.label() }
     if is_ascii_digit(c) { return l.number(start, c) }
     if c == '.' && l.at_fn(is_ascii_digit) { return l.number(start, c) }
@@ -1070,7 +1164,7 @@ priv fn Lexer.invalid_char_in_code(mut l: Lexer, start: u64, c: u32) -> Kind {
 }
 
 priv fn Lexer.ident(mut l: Lexer, start: u64) -> Kind {
-    let _ = l.eat_while_fn(is_id_continue)
+    l.eat_id_continue()
     let ident: view str = l.text[start..l.pos]
 
     // Whether the text before the identifier ends in `.` or `@` (but not in

@@ -1630,7 +1630,10 @@ priv struct Checkpoint {
 /// Create a new parser for the text in the given syntax mode.
 priv fn Parser.new(text: str, mode: Mode) -> Parser {
     let placeholder = Token { kind: Kind.End, node: Node.leaf(Kind.End, ""), n_trivia: 0, newline: false, has_column: false, column: 0, parbreak: false, start: 0, prev_end: 0 }
-    let p = Parser { lexer: Lexer.new(text, mode), nl_mode: .Continue, token: move placeholder, balanced: true, nodes: [], memo: [], depth: 0 }
+    // Room for a node per eight bytes of text spares most regrowth of the
+    // node stack: measured, a sixteenth is worse and a quarter no better.
+    let nodes: Vec<Node> = Vec.with_capacity(text.len() / 8 + 16)
+    let p = Parser { lexer: Lexer.new(text, mode), nl_mode: .Continue, token: move placeholder, balanced: true, nodes: move nodes, memo: [], depth: 0 }
     p.token = p.lex()
     p
 }
@@ -1726,18 +1729,19 @@ priv fn Parser.flush_trivia(mut p: Parser) {
     p.token.prev_end = p.token.start
 }
 
-/// Remove the nodes from `at` to the end and return them in reverse order.
-priv fn pop_reversed(mut nodes: Vec<Node>, at: u64) -> Vec<Node> {
-    let out: Vec<Node> = []
-    while nodes.len() > at {
-        if nodes.try_pop() is .Some(node) { out.push(move node) }
+/// Remove the nodes from `start` up to (but excluding) `end` and return them
+/// in order. The nodes after `end` move down to close the gap.
+priv fn remove_range(mut nodes: Vec<Node>, start: u64, end: u64) -> Vec<Node> {
+    if end <= start { return [] }
+    let count = end - start
+    let removed: Vec<Node> = Vec.with_capacity(count)
+    for i in start..end {
+        removed.push(std.mem.replace(mut nodes[i], Node { kind: Kind.End }))
     }
-    out
-}
-
-/// Append reversed nodes in their original order.
-priv fn push_reversed(mut nodes: Vec<Node>, mut reversed: Vec<Node>) {
-    while reversed.try_pop() is .Some(node) { nodes.push(move node) }
+    let len = nodes.len()
+    for i in end..len { nodes.swap(i - count, i) }
+    nodes.truncate(len - count)
+    removed
 }
 
 /// Insert a node at the given index.
@@ -1756,11 +1760,8 @@ priv fn insert_node(mut nodes: Vec<Node>, at: u64, move node: Node) {
 priv fn Parser.wrap(mut p: Parser, from: u64, kind: Kind) {
     let to = p.before_trivia()
     let start = std.num.min(from, to)
-    let trivia = pop_reversed(mut p.nodes, to)
-    let children = pop_reversed(mut p.nodes, start)
-    children.reverse()
-    p.nodes.push(Node.inner(kind, move children))
-    push_reversed(mut p.nodes, mut trivia)
+    let children = remove_range(mut p.nodes, start, to)
+    insert_node(mut p.nodes, start, Node.inner(kind, move children))
 }
 
 /// Wrap the nodes from a marker up to (but excluding) the current token in
@@ -1769,13 +1770,11 @@ priv fn Parser.wrap(mut p: Parser, from: u64, kind: Kind) {
 priv fn Parser.wrap_error(mut p: Parser, from: u64, message: str) {
     let to = p.before_trivia()
     let start = std.num.min(from, to)
-    let trivia = pop_reversed(mut p.nodes, to)
-    let removed = pop_reversed(mut p.nodes, start)
+    let removed = remove_range(mut p.nodes, start, to)
     let len: u64 = 0
     for node in removed { len += node.len }
     let end = p.token.prev_end
-    p.nodes.push(Node.error(message, p.lexer.text[(end - len)..end]))
-    push_reversed(mut p.nodes, mut trivia)
+    insert_node(mut p.nodes, start, Node.error(message, p.lexer.text[(end - len)..end]))
 }
 
 /// Parse within the syntax mode for subsequent tokens (does not change the

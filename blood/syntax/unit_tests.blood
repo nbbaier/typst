@@ -50,7 +50,7 @@ test "kind sets: union, removal and the grammar's sets" {
 
 test "nodes: lengths, text and consistency" {
     let leaf = typst.syntax.Node.leaf(typst.syntax.Kind.Text, "h\u{e9}")
-    assert leaf.len == 3 && !leaf.is_empty() && leaf.consistent()
+    assert leaf.len == 3 && !leaf.is_empty() && leaf.consistent() && leaf.problems.is_none()
 
     let inner = typst.syntax.Node.inner(typst.syntax.Kind.Markup, [
         typst.syntax.Node.leaf(typst.syntax.Kind.Text, "a"),
@@ -68,28 +68,44 @@ test "nodes: lengths, text and consistency" {
     assert !leaf.consistent()
 }
 
+test "nodes: stay small enough to move cheaply" {
+    // The parser moves every node several times. At 88 bytes, with the
+    // problems in a vector, parsing took over a tenth longer: the compiler copied
+    // a node with moves that overlap.
+    assert std.mem.size_of<typst.syntax.Node>() == 72
+}
+
+/// A copy of the node's problems. Traps if it has none.
+priv fn problems(node: typst.syntax.Node) -> typst.syntax.Problems {
+    assert node.problems.is_some()
+    match node.problems {
+        .Some(boxed) => boxed.get()
+        .None => typst.syntax.Problems {}
+    }
+}
+
 test "nodes: conversion to errors" {
     let node = typst.syntax.Node.inner(typst.syntax.Kind.Named, [
         typst.syntax.Node.leaf(typst.syntax.Kind.Ident, "a"),
         typst.syntax.Node.leaf(typst.syntax.Kind.Colon, ":"),
     ])
     node.unexpected()
-    assert node.kind == typst.syntax.Kind.Error && node.message == "unexpected named pair"
+    assert node.kind == typst.syntax.Kind.Error && problems(node).message == "unexpected named pair"
     assert node.text == "a:" && node.len == 2 && node.children.is_empty() && node.consistent()
 
     // An error stays as it is.
     node.convert_to_error("something else")
-    assert node.message == "unexpected named pair"
+    assert problems(node).message == "unexpected named pair"
 
     let keyword = typst.syntax.Node.leaf(typst.syntax.Kind.Let, "let")
     keyword.expected("identifier")
-    assert keyword.message == "expected identifier, found keyword `let`"
-    assert keyword.hints.len() == 1
-    assert keyword.hints[0].text == "keyword `let` is not allowed as an identifier; try `let_` instead"
+    assert problems(keyword).message == "expected identifier, found keyword `let`"
+    assert problems(keyword).hints.len() == 1
+    assert problems(keyword).hints[0].text == "keyword `let` is not allowed as an identifier; try `let_` instead"
 
     let number = typst.syntax.Node.leaf(typst.syntax.Kind.Int, "1")
     number.expected("identifier")
-    assert number.message == "expected identifier, found integer" && number.hints.is_empty()
+    assert problems(number).message == "expected identifier, found integer" && problems(number).hints.is_empty()
 
     let star = typst.syntax.Node.leaf(typst.syntax.Kind.Star, "*")
     star.convert_to_kind(typst.syntax.Kind.Text)
@@ -102,14 +118,14 @@ test "nodes: hints go to the newest warning, else to the error" {
     node.warn_at(1, 2, "second")
     node.hint("for the second")
     node.hint_at(0, 1, "also for the second")
-    assert node.warnings.len() == 2
-    assert node.warnings[0].hints.is_empty() && node.warnings[1].hints.len() == 2
-    assert node.warnings[1].ranged && node.warnings[1].start == 1 && node.warnings[1].end == 2
-    assert node.warnings[1].hints[1].ranged && !node.warnings[1].hints[0].ranged
+    assert problems(node).warnings.len() == 2
+    assert problems(node).warnings[0].hints.is_empty() && problems(node).warnings[1].hints.len() == 2
+    assert problems(node).warnings[1].ranged && problems(node).warnings[1].start == 1 && problems(node).warnings[1].end == 2
+    assert problems(node).warnings[1].hints[1].ranged && !problems(node).warnings[1].hints[0].ranged
 
     let error = typst.syntax.Node.error("bad", "x")
     error.hint("try y")
-    assert error.hints.len() == 1 && error.warnings.is_empty()
+    assert problems(error).hints.len() == 1 && problems(error).warnings.is_empty()
 }
 
 test "dump: escapes quotes, backslashes and controls only" {

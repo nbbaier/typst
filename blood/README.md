@@ -145,9 +145,18 @@ blood run --release -- bench build/corpus.bin 25
 ```
 
 On the machine this was written on, over the corpus `check.sh` builds, the
-Rust parser reached about 41 MB/s and the port about 32 MB/s (the best of
-five runs each; single runs varied by a fifth). The Rust figure is for
-`typst-syntax` as the oracle builds it.
+port reached about 41 MB/s and the Rust parser about 40 MB/s (the best of ten
+runs each, taken in turns; the median runs were 40 and 38 MB/s). That is the
+same speed within what such a measurement can tell apart. The Rust figure is
+for `typst-syntax` as the oracle builds it.
+
+What the time goes to is moving nodes, not lexing. Two changes took the port
+from four fifths of the Rust parser's speed to level with it: collecting the
+children of a new inner node in one pass over the node stack, and keeping
+`Node` at 72 bytes, with the diagnostics few nodes have behind a `Box`. At 88
+bytes the compiler copied a node with overlapping moves, which cost over a tenth
+of the time while executing no more instructions, so instruction counts are a
+poor guide here and timings taken in turns are a better one.
 
 ## A bug in the Rust parser that the port reproduces
 
