@@ -111,6 +111,25 @@ pub fn Node.push_full_text(n: Node, mut out: str) {
     }
 }
 
+/// The full text of the node. For an inner node this walks the tree.
+pub fn Node.full_text(n: Node) -> str {
+    let out: str = ""
+    n.push_full_text(mut out)
+    out
+}
+
+/// Whether the lengths in the tree are consistent: a leaf or error is as
+/// long as its text, and an inner node as long as its children together.
+pub fn Node.consistent(n: Node) -> bool {
+    if !n.inner { return n.len == n.text.len() && n.children.is_empty() }
+    let sum: u64 = 0
+    for child in n.children {
+        if !child.consistent() { return false }
+        sum += child.len
+    }
+    sum == n.len && n.text.is_empty()
+}
+
 /// Convert the node to another kind.
 ///
 /// Traps if trying to convert to or from an error.
@@ -122,9 +141,7 @@ pub fn Node.convert_to_kind(mut n: Node, kind: Kind) {
 /// Convert the node to an error, if it isn't already one.
 pub fn Node.convert_to_error(mut n: Node, message: view str) {
     if n.kind != Kind.Error {
-        let text: str = ""
-        n.push_full_text(mut text)
-        n = Node.error(message, text)
+        n = Node.error(message, n.full_text())
     }
 }
 
