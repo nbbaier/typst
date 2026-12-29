@@ -54,11 +54,11 @@ priv fn is_incb_linker(c: u32) -> bool {
 /// text started there.
 pub fn grapheme_end(text: str, from: u64, to: u64) -> u64 {
     if from >= to { return to }
-    let first = std.text.decode_char(text, from)
+    let first = char_at(text, from)
     let at = from + first.len
     let before = grapheme_cat(first.c)
     while at < to {
-        let next = std.text.decode_char(text, at)
+        let next = char_at(text, at)
         let after = grapheme_cat(next.c)
         if is_grapheme_break(text, from, at, before, after) { return at }
         at += next.len
@@ -107,7 +107,7 @@ priv fn after_incb_linked_consonant(text: str, origin: u64, at: u64) -> bool {
     let i = at
     while i > origin {
         i = std.text.char_start_before(text, i)
-        let c = std.text.scalar_at(text, i)
+        let c = scalar_at(text, i)
         if is_incb_linker(c) {
             linkers += 1
         } else if !in_ranges(typst.syntax.ucd.INCB_EXTEND, c) {
@@ -123,7 +123,7 @@ priv fn after_emoji_zwj(text: str, origin: u64, at: u64) -> bool {
     let i = std.text.char_start_before(text, at)
     while i > origin {
         i = std.text.char_start_before(text, i)
-        let cat = grapheme_cat(std.text.scalar_at(text, i))
+        let cat = grapheme_cat(scalar_at(text, i))
         if cat == GC_EXTENDED_PICTOGRAPHIC { return true }
         if cat != GC_EXTEND { return false }
     }
@@ -136,7 +136,7 @@ priv fn regional_indicators_before(text: str, origin: u64, at: u64) -> u64 {
     let i = at
     while i > origin {
         i = std.text.char_start_before(text, i)
-        if grapheme_cat(std.text.scalar_at(text, i)) != GC_REGIONAL_INDICATOR { break }
+        if grapheme_cat(scalar_at(text, i)) != GC_REGIONAL_INDICATOR { break }
         count += 1
     }
     count

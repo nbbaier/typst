@@ -1140,7 +1140,7 @@ priv fn str_value(text: str) -> str {
     let out: str = ""
     let at: u64 = 1
     while at < end {
-        let d = std.text.decode_char(text, at)
+        let d = char_at(text, at)
         at += d.len
         if d.c != '\\' {
             std.text.push_scalar(mut out, d.c)
@@ -1152,7 +1152,7 @@ priv fn str_value(text: str) -> str {
             out.push(text[start..at])
             continue
         }
-        let e = std.text.decode_char(text, at)
+        let e = char_at(text, at)
         at += e.len
         if e.c == '\\' {
             out.push("\\")

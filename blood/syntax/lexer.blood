@@ -66,7 +66,7 @@ pub fn Lexer.column(l: Lexer, index: u64) -> u64 {
     let count: u64 = 0
     while at > 0 {
         let start = std.text.char_start_before(l.text, at)
-        if is_newline(std.text.scalar_at(l.text, start)) { break }
+        if is_newline(scalar_at(l.text, start)) { break }
         count += 1
         at = start
     }
@@ -82,13 +82,13 @@ priv fn Lexer.done(l: Lexer) -> bool { l.pos >= l.limit }
 /// The character at the cursor, or `EOF`.
 priv fn Lexer.peek(l: Lexer) -> u32 {
     if l.pos >= l.limit { return EOF }
-    std.text.scalar_at(l.text, l.pos)
+    scalar_at(l.text, l.pos)
 }
 
 /// Consume and return the character at the cursor, or return `EOF`.
 priv fn Lexer.eat(mut l: Lexer) -> u32 {
     if l.pos >= l.limit { return EOF }
-    let d = std.text.decode_char(l.text, l.pos)
+    let d = char_at(l.text, l.pos)
     l.pos += d.len
     d.c
 }
@@ -101,11 +101,11 @@ priv fn Lexer.scout(l: Lexer, n: i64) -> u32 {
         let left = n
         while left > 0 {
             if at >= l.limit { return EOF }
-            at += std.text.decode_char(l.text, at).len
+            at += char_at(l.text, at).len
             left -= 1
         }
         if at >= l.limit { return EOF }
-        std.text.scalar_at(l.text, at)
+        scalar_at(l.text, at)
     } else {
         let left = n
         while left < 0 {
@@ -113,7 +113,7 @@ priv fn Lexer.scout(l: Lexer, n: i64) -> u32 {
             at = std.text.char_start_before(l.text, at)
             left += 1
         }
-        std.text.scalar_at(l.text, at)
+        scalar_at(l.text, at)
     }
 }
 
@@ -165,7 +165,7 @@ priv fn Lexer.eat_if_str(mut l: Lexer, s: str) -> bool {
 priv fn Lexer.eat_while_fn(mut l: Lexer, pred: fn(u32) -> bool) -> u64 {
     let start = l.pos
     while l.pos < l.limit {
-        let d = std.text.decode_char(l.text, l.pos)
+        let d = char_at(l.text, l.pos)
         if !pred(d.c) { break }
         l.pos += d.len
     }
@@ -179,7 +179,7 @@ priv fn Lexer.eat_while_char(mut l: Lexer, c: u32) {
 /// Eat until the predicate holds or the text ends.
 priv fn Lexer.eat_until_fn(mut l: Lexer, pred: fn(u32) -> bool) {
     while l.pos < l.limit {
-        let d = std.text.decode_char(l.text, l.pos)
+        let d = char_at(l.text, l.pos)
         if pred(d.c) { break }
         l.pos += d.len
     }
@@ -272,7 +272,7 @@ pub fn Lexer.peek_kind(mut l: Lexer) -> Kind {
 priv fn Lexer.whitespace(mut l: Lexer, start: u64, c: u32) -> Kind {
     let before = l.pos
     while l.pos < l.limit {
-        let d = std.text.decode_char(l.text, l.pos)
+        let d = char_at(l.text, l.pos)
         if !is_space(d.c, l.mode) { break }
         l.pos += d.len
     }
@@ -407,7 +407,7 @@ priv fn is_whitespace_or_backtick(c: u32) -> bool { is_whitespace(c) || c == '`'
 priv fn Lexer.all_whitespace(l: Lexer, r: Range) -> bool {
     let at = r.a
     while at < r.b {
-        let d = std.text.decode_char(l.text, at)
+        let d = char_at(l.text, at)
         if !is_whitespace(d.c) { return false }
         at += d.len
     }
@@ -419,7 +419,7 @@ priv fn Lexer.leading_whitespace(l: Lexer, r: Range) -> u64 {
     let at = r.a
     let count: u64 = 0
     while at < r.b {
-        let d = std.text.decode_char(l.text, at)
+        let d = char_at(l.text, at)
         if !is_whitespace(d.c) { break }
         count += 1
         at += d.len
@@ -432,7 +432,7 @@ priv fn Lexer.trimmed_ends_with_backtick(l: Lexer, r: Range) -> bool {
     let at = r.b
     while at > r.a {
         let start = std.text.char_start_before(l.text, at)
-        let c = std.text.scalar_at(l.text, start)
+        let c = scalar_at(l.text, start)
         if !is_whitespace(c) { return c == '`' }
         at = start
     }
@@ -533,7 +533,7 @@ priv fn Lexer.blocky_raw(mut l: Lexer, mut nodes: Vec<Node>) {
         let at = line.a
         let taken: u64 = 0
         while taken < dedent && at < line.b {
-            at += std.text.decode_char(l.text, at).len
+            at += char_at(l.text, at).len
             taken += 1
         }
         let offset = at - line.a
@@ -1231,7 +1231,7 @@ priv fn is_suffix_char(c: u32) -> bool { is_ascii_alphanumeric(c) || c == '%' }
 priv fn Lexer.string(mut l: Lexer) -> Kind {
     let escaped = false
     while l.pos < l.limit {
-        let d = std.text.decode_char(l.text, l.pos)
+        let d = char_at(l.text, l.pos)
         if d.c == '"' && !escaped { break }
         escaped = d.c == '\\' && !escaped
         l.pos += d.len
@@ -1298,7 +1298,7 @@ priv fn split_newlines(text: str, from: u64, to: u64) -> Vec<Range> {
     let end = from
 
     while at < to {
-        let d = std.text.decode_char(text, at)
+        let d = char_at(text, at)
         at += d.len
         if is_newline(d.c) {
             if d.c == '\r' && at < to && text.byte(at) == '\n' { at += 1 }
@@ -1317,7 +1317,7 @@ priv fn count_newlines(text: str, from: u64, to: u64) -> u64 {
     let newlines: u64 = 0
     let at = from
     while at < to {
-        let d = std.text.decode_char(text, at)
+        let d = char_at(text, at)
         at += d.len
         if is_newline(d.c) {
             if d.c == '\r' && at < to && text.byte(at) == '\n' { at += 1 }

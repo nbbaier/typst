@@ -8,6 +8,30 @@ namespace typst.syntax
 /// Sentinel returned by the scanner when there is no character.
 pub const EOF: u32 = 0x110000
 
+/// A character of a text and the number of bytes it takes up there.
+@derive(Copy)
+pub struct Char {
+    c: u32
+    len: u64
+}
+
+/// Decode the character that starts at a byte offset of the text.
+///
+/// Most source text is ASCII, which needs no decoding.
+pub fn char_at(text: str, at: u64) -> Char {
+    let byte = text.byte(at)
+    if byte < 0x80 { return Char { c: byte.to_u32(), len: 1 } }
+    let decoded = std.text.decode_char(text, at)
+    Char { c: decoded.c, len: decoded.len }
+}
+
+/// The character that starts at a byte offset of the text.
+pub fn scalar_at(text: str, at: u64) -> u32 {
+    let byte = text.byte(at)
+    if byte < 0x80 { return byte.to_u32() }
+    std.text.scalar_at(text, at)
+}
+
 /// Whether `c` lies in one of the inclusive ranges of a flattened table.
 pub fn in_ranges(table: [u32], c: u32) -> bool {
     let lo: u64 = 0
