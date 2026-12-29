@@ -898,25 +898,139 @@ E 66..67 "unclosed delimiter"
     assert typst.syntax.dump(typst.syntax.parse(text)) == expected
 }
 
-test "nesting deeper than the limit is an error, not a crash" {
-    let text: str = ""
-    for _ in 0..400 { text.push("(") }
-    let out = typst.syntax.dump(typst.syntax.parse_code(text))
-    assert out.contains("\"maximum parsing depth exceeded\"")
+test "markup: comments, comparisons, assignments and literals" {
+    let text = r#"#!shebang
+// line
+/* block /* nested */ */
+#{ a == b; a < b; a <= b; a > b; a += 1; a -= 1; a *= 1; a /= 1; none; auto; 1.5d; ("k": 1); include "a.typ" }
+$ arrow.r.long $"#
+    let expected = r##"Markup 170
+ Shebang "#!shebang"
+ SpaceWithNewline "\n"
+ LineComment "// line"
+ SpaceWithNewline "\n"
+ BlockComment "/* block /* nested */ */"
+ SpaceWithNewline "\n"
+ Hash "#"
+ CodeBlock 109
+  LeftBrace "{"
+  SpaceNoNewline " "
+  Code 105
+   Binary 6
+    Ident "a"
+    SpaceNoNewline " "
+    EqEq "=="
+    SpaceNoNewline " "
+    Ident "b"
+   Semicolon ";"
+   SpaceNoNewline " "
+   Binary 5
+    Ident "a"
+    SpaceNoNewline " "
+    Lt "<"
+    SpaceNoNewline " "
+    Ident "b"
+   Semicolon ";"
+   SpaceNoNewline " "
+   Binary 6
+    Ident "a"
+    SpaceNoNewline " "
+    LtEq "<="
+    SpaceNoNewline " "
+    Ident "b"
+   Semicolon ";"
+   SpaceNoNewline " "
+   Binary 5
+    Ident "a"
+    SpaceNoNewline " "
+    Gt ">"
+    SpaceNoNewline " "
+    Ident "b"
+   Semicolon ";"
+   SpaceNoNewline " "
+   Binary 6
+    Ident "a"
+    SpaceNoNewline " "
+    PlusEq "+="
+    SpaceNoNewline " "
+    Int "1"
+   Semicolon ";"
+   SpaceNoNewline " "
+   Binary 6
+    Ident "a"
+    SpaceNoNewline " "
+    HyphEq "-="
+    SpaceNoNewline " "
+    Int "1"
+   Semicolon ";"
+   SpaceNoNewline " "
+   Binary 6
+    Ident "a"
+    SpaceNoNewline " "
+    StarEq "*="
+    SpaceNoNewline " "
+    Int "1"
+   Semicolon ";"
+   SpaceNoNewline " "
+   Binary 6
+    Ident "a"
+    SpaceNoNewline " "
+    SlashEq "/="
+    SpaceNoNewline " "
+    Int "1"
+   Semicolon ";"
+   SpaceNoNewline " "
+   None "none"
+   Semicolon ";"
+   SpaceNoNewline " "
+   Auto "auto"
+   Semicolon ";"
+   SpaceNoNewline " "
+   Decimal "1.5d"
+   Semicolon ";"
+   SpaceNoNewline " "
+   Dict 8
+    LeftParen "("
+    Keyed 6
+     Str "\"k\""
+     Colon ":"
+     SpaceNoNewline " "
+     Int "1"
+    RightParen ")"
+   Semicolon ";"
+   SpaceNoNewline " "
+   ModuleInclude 15
+    Include "include"
+    SpaceNoNewline " "
+    Str "\"a.typ\""
+  SpaceNoNewline " "
+  RightBrace "}"
+ SpaceWithNewline "\n"
+ Equation 16
+  Dollar "$"
+  SpaceNoNewline " "
+  Math 12
+   MathFieldAccess 12
+    MathFieldAccess 7
+     MathIdent "arrow"
+     Dot "."
+     MathIdent "r"
+    Dot "."
+    MathIdent "long"
+  SpaceNoNewline " "
+  Dollar "$"
+"##
+    assert typst.syntax.dump(typst.syntax.parse(text)) == expected
 }
 
-test "graphemes: Indic conjuncts need a leading consonant" {
-    // Consonant, linker, consonant, vowel sign: one cluster.
-    let joined = "\u{915}\u{94D}\u{937}\u{93F}"
-    assert typst.syntax.grapheme_end(joined, 0, joined.len()) == joined.len()
-    // Without the leading consonant, the linker stands alone.
-    assert typst.syntax.grapheme_end(joined, 3, joined.len()) == 6
-}
-
-test "graphemes: flags pair up and emoji join at ZWJ" {
-    let flags = "\u{1F1E9}\u{1F1EA}\u{1F1EB}"
-    assert typst.syntax.grapheme_end(flags, 0, flags.len()) == 8
-    let family = "\u{1F468}\u{200D}\u{1F469}x"
-    assert typst.syntax.grapheme_end(family, 0, family.len()) == family.len() - 1
-    assert typst.syntax.grapheme_end("\r\nx", 0, 3) == 2
+test "markup: a raw block whose tree loses a byte" {
+    let text = r#"``` 
+```"#
+    let expected = r#"Markup 7
+ Raw 7
+  RawDelim "```"
+  RawTrimmed "\n"
+  RawDelim "```"
+"#
+    assert typst.syntax.dump(typst.syntax.parse(text)) == expected
 }

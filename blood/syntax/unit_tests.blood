@@ -1,0 +1,409 @@
+// Hand-written tests of the port's own pieces. `parser_tests.blood` holds the
+// generated ones that compare whole trees with the Rust parser's.
+namespace typst.syntax.tests
+
+test "kinds: names and predicates" {
+    assert typst.syntax.Kind.End.index() == 0 && typst.syntax.Kind.DestructAssignment.index() == 142
+    assert typst.syntax.Kind.SpaceWithNewline.ident() == "SpaceWithNewline"
+    assert typst.syntax.Kind.Let.name() == "keyword `let`" && typst.syntax.Kind.Named.name() == "named pair"
+    assert typst.syntax.Kind.Let.is_keyword() && !typst.syntax.Kind.Ident.is_keyword()
+    assert typst.syntax.Kind.LineComment.is_trivia() && !typst.syntax.Kind.Text.is_trivia()
+    assert typst.syntax.Kind.LeftParen.is_grouping() && !typst.syntax.Kind.Comma.is_grouping()
+    assert typst.syntax.Kind.RightBrace.is_terminator() && !typst.syntax.Kind.LeftBrace.is_terminator()
+    assert typst.syntax.Kind.Error.is_error() && !typst.syntax.Kind.End.is_error()
+}
+
+test "kind sets: membership at the edges of both words" {
+    // The first and last kind of each of the two 64-bit words of a set.
+    let edges: Vec<typst.syntax.Kind> = [typst.syntax.Kind.End, typst.syntax.Kind.Plus, typst.syntax.Kind.Minus, typst.syntax.Kind.SetRule]
+    let indices: Vec<u64> = [0, 63, 64, 127]
+    for i in 0..edges.len() {
+        assert edges[i].index() == indices[i]
+        let one = typst.syntax.KindSet.new().add(edges[i])
+        for j in 0..edges.len() {
+            assert one.contains(edges[j]) == (i == j)
+        }
+        assert one.add(edges[i]) == one
+        assert one.remove(edges[i]) == typst.syntax.KindSet.new()
+    }
+    // Kinds past the 128th are never members.
+    assert typst.syntax.Kind.ShowRule.index() == 128
+    assert !typst.syntax.kinds(edges).contains(typst.syntax.Kind.ShowRule)
+}
+
+test "kind sets: union, removal and the grammar's sets" {
+    // `Markup` and `Not` lie on either side of the two words of a set.
+    assert typst.syntax.Kind.Markup.index() < 64 && typst.syntax.Kind.Not.index() >= 64
+    let a = typst.syntax.kinds([typst.syntax.Kind.Markup, typst.syntax.Kind.Not])
+    let b = typst.syntax.kinds([typst.syntax.Kind.Not, typst.syntax.Kind.Ident])
+    let both = a.union(b)
+    assert both.contains(typst.syntax.Kind.Markup) && both.contains(typst.syntax.Kind.Not) && both.contains(typst.syntax.Kind.Ident)
+    assert !both.remove(typst.syntax.Kind.Not).contains(typst.syntax.Kind.Not)
+    assert both.remove(typst.syntax.Kind.Text) == both
+
+    assert typst.syntax.set_stmt().contains(typst.syntax.Kind.Let)
+    assert typst.syntax.set_unary_op().contains(typst.syntax.Kind.Not) && !typst.syntax.set_unary_op().contains(typst.syntax.Kind.Star)
+    assert typst.syntax.set_code_expr().contains(typst.syntax.Kind.Ident) && !typst.syntax.set_code_expr().contains(typst.syntax.Kind.Dots)
+    assert typst.syntax.set_arg().contains(typst.syntax.Kind.Dots)
+    assert typst.syntax.set_pattern().contains(typst.syntax.Kind.Underscore)
+}
+
+test "nodes: lengths, text and consistency" {
+    let leaf = typst.syntax.Node.leaf(typst.syntax.Kind.Text, "h\u{e9}")
+    assert leaf.len == 3 && !leaf.is_empty() && leaf.consistent()
+
+    let inner = typst.syntax.Node.inner(typst.syntax.Kind.Markup, [
+        typst.syntax.Node.leaf(typst.syntax.Kind.Text, "a"),
+        typst.syntax.Node.inner(typst.syntax.Kind.Strong, [typst.syntax.Node.leaf(typst.syntax.Kind.Star, "*"), typst.syntax.Node.error("oops", "b c")]),
+    ])
+    assert inner.len == 5 && inner.full_text() == "a*b c" && inner.consistent()
+
+    let empty = typst.syntax.Node.inner(typst.syntax.Kind.Markup, [])
+    assert empty.is_empty() && empty.consistent() && empty.full_text() == ""
+
+    // A length that is not the sum of the children's is caught.
+    inner.len = 4
+    assert !inner.consistent()
+    leaf.len = 2
+    assert !leaf.consistent()
+}
+
+test "nodes: conversion to errors" {
+    let node = typst.syntax.Node.inner(typst.syntax.Kind.Named, [
+        typst.syntax.Node.leaf(typst.syntax.Kind.Ident, "a"),
+        typst.syntax.Node.leaf(typst.syntax.Kind.Colon, ":"),
+    ])
+    node.unexpected()
+    assert node.kind == typst.syntax.Kind.Error && node.message == "unexpected named pair"
+    assert node.text == "a:" && node.len == 2 && node.children.is_empty() && node.consistent()
+
+    // An error stays as it is.
+    node.convert_to_error("something else")
+    assert node.message == "unexpected named pair"
+
+    let keyword = typst.syntax.Node.leaf(typst.syntax.Kind.Let, "let")
+    keyword.expected("identifier")
+    assert keyword.message == "expected identifier, found keyword `let`"
+    assert keyword.hints.len() == 1
+    assert keyword.hints[0].text == "keyword `let` is not allowed as an identifier; try `let_` instead"
+
+    let number = typst.syntax.Node.leaf(typst.syntax.Kind.Int, "1")
+    number.expected("identifier")
+    assert number.message == "expected identifier, found integer" && number.hints.is_empty()
+
+    let star = typst.syntax.Node.leaf(typst.syntax.Kind.Star, "*")
+    star.convert_to_kind(typst.syntax.Kind.Text)
+    assert star.kind == typst.syntax.Kind.Text && star.text == "*"
+}
+
+test "nodes: hints go to the newest warning, else to the error" {
+    let node = typst.syntax.Node.leaf(typst.syntax.Kind.Text, "abc")
+    node.warn("first")
+    node.warn_at(1, 2, "second")
+    node.hint("for the second")
+    node.hint_at(0, 1, "also for the second")
+    assert node.warnings.len() == 2
+    assert node.warnings[0].hints.is_empty() && node.warnings[1].hints.len() == 2
+    assert node.warnings[1].ranged && node.warnings[1].start == 1 && node.warnings[1].end == 2
+    assert node.warnings[1].hints[1].ranged && !node.warnings[1].hints[0].ranged
+
+    let error = typst.syntax.Node.error("bad", "x")
+    error.hint("try y")
+    assert error.hints.len() == 1 && error.warnings.is_empty()
+}
+
+test "dump: escapes quotes, backslashes and controls only" {
+    let out: str = ""
+    typst.syntax.push_escaped(mut out, "a\"b\\c\n\r\t\u{1}\u{7f}\u{e9}\u{2028}")
+    let expected: str = r#""a\"b\\c\n\r\t\x01\x7f"#
+    expected.push("\u{e9}\u{2028}\"")
+    assert out == expected
+}
+
+test "dump: an empty text in each mode" {
+    assert typst.syntax.dump(typst.syntax.parse("")) == "Markup 0\n"
+    assert typst.syntax.dump(typst.syntax.parse_code("")) == "Code 0\n"
+    assert typst.syntax.dump(typst.syntax.parse_math("")) == "Math 0\n"
+}
+
+test "diagnostics: positions, order and hints" {
+    let found = typst.syntax.diagnostics(typst.syntax.parse("#let x = (1 pt, a: 1, a: 2)\n```C++ x```"))
+
+    assert found.errors.len() == 3
+    assert found.errors[0].error && found.errors[0].start == 12 && found.errors[0].end == 14
+    assert found.errors[0].message == "expected comma, but found numeric suffix"
+    assert found.errors[0].hints.len() == 1 && !found.errors[0].hints[0].ranged
+    assert found.errors[0].hints[0].text == "if you meant to use a unit, try `1pt` instead"
+    assert found.errors[1].start == 16 && found.errors[1].end == 20 && found.errors[1].hints.is_empty()
+    assert found.errors[2].start == 22 && found.errors[2].end == 26
+
+    assert found.warnings.len() == 1
+    assert !found.warnings[0].error && found.warnings[0].start == 31 && found.warnings[0].end == 34
+    assert found.warnings[0].message == "no whitespace between language tag and raw text"
+    assert found.warnings[0].hints.len() == 4
+    assert !found.warnings[0].hints[0].ranged
+    // The range of a hint is absolute, like that of its warning.
+    assert found.warnings[0].hints[2].ranged && found.warnings[0].hints[2].start == 31 && found.warnings[0].hints[2].end == 32
+}
+
+test "diagnostics: none for clean input" {
+    let found = typst.syntax.diagnostics(typst.syntax.parse("= Title\n$$x^2$$ and #f(1)[*b*]\n"))
+    assert found.errors.is_empty() && found.warnings.is_empty()
+}
+
+test "trees keep every byte of the source, valid or not" {
+    let texts: Vec<str> = [
+        "",
+        "= Hi *there* _you_\n- a\n  - b\n",
+        "#let (a, (b, ..c)) = (1, (2, 3)); #f(x: 1)[y] $$ x^2_i / (1 + 2) $$",
+        "*unclosed _and #( [ { \" ``` $$ a_( \\u{",
+        "\r\n\t \u{feff}\u{2028}#!\u{0}/* /* */ // x",
+        "\u{915}\u{94d}\u{937} \u{1f468}\u{200d}\u{1f469} e\u{301} \u{1f1e9}\u{1f1ea}",
+        ")]}*/ #0x #1e+ #\"\\u{110000}\" <> @ ::",
+    ]
+    for text in texts {
+        let markup = typst.syntax.parse(text)
+        let code = typst.syntax.parse_code(text)
+        let math = typst.syntax.parse_math(text)
+        assert markup.kind == typst.syntax.Kind.Markup && markup.consistent() && markup.full_text() == text
+        assert code.kind == typst.syntax.Kind.Code && code.consistent() && code.full_text() == text
+        assert math.kind == typst.syntax.Kind.Math && math.consistent() && math.full_text() == text
+    }
+}
+
+test "the depth limit holds in every mode" {
+    let parens: str = ""
+    for _ in 0..400 { parens.push("(") }
+    let emphasis: str = ""
+    for _ in 0..300 { emphasis.push("*_") }
+    let limit: str = "\"maximum parsing depth exceeded\""
+
+    let code = typst.syntax.parse_code(parens)
+    let math = typst.syntax.parse_math(parens)
+    let markup = typst.syntax.parse(emphasis)
+    assert typst.syntax.dump(code).contains(limit) && code.full_text() == parens && code.consistent()
+    assert typst.syntax.dump(math).contains(limit) && math.full_text() == parens && math.consistent()
+    assert typst.syntax.dump(markup).contains(limit) && markup.full_text() == emphasis && markup.consistent()
+
+    // Parentheses are plain text in markup, so they cannot nest too deeply.
+    assert !typst.syntax.dump(typst.syntax.parse(parens)).contains(limit)
+}
+
+test "characters: decoding with and without the ASCII shortcut" {
+    let text: str = "a\u{e9}\u{4e2d}\u{1f600}\n"
+    let expected: Vec<u32> = [0x61, 0xe9, 0x4e2d, 0x1f600, 0x0a]
+    let lengths: Vec<u64> = [1, 2, 3, 4, 1]
+    let at: u64 = 0
+    for i in 0..expected.len() {
+        let decoded = typst.syntax.char_at(text, at)
+        assert decoded.c == expected[i] && decoded.len == lengths[i]
+        assert typst.syntax.scalar_at(text, at) == expected[i]
+        at += decoded.len
+    }
+    assert at == text.len()
+}
+
+test "characters: classes at their edges" {
+    assert typst.syntax.is_newline(0x0a) && typst.syntax.is_newline(0x0b) && typst.syntax.is_newline(0x0c) && typst.syntax.is_newline(0x0d)
+    assert typst.syntax.is_newline(0x85) && typst.syntax.is_newline(0x2028) && typst.syntax.is_newline(0x2029)
+    assert !typst.syntax.is_newline(0x20) && !typst.syntax.is_newline(0x09)
+    assert typst.syntax.is_id_start('_') && !typst.syntax.is_id_start('-') && typst.syntax.is_id_continue('-')
+    assert typst.syntax.is_math_id_start('a') && !typst.syntax.is_math_id_start('_') && !typst.syntax.is_math_id_continue('_')
+    assert typst.syntax.is_valid_in_label_literal(':') && typst.syntax.is_valid_in_label_literal('.') && !typst.syntax.is_valid_in_label_literal('/')
+    assert !typst.syntax.is_xid_start(typst.syntax.EOF) && !typst.syntax.is_whitespace(typst.syntax.EOF) && !typst.syntax.is_newline(typst.syntax.EOF)
+    assert typst.syntax.is_math_opening('(') && typst.syntax.is_math_closing(')') && !typst.syntax.is_math_opening(')')
+    assert typst.syntax.is_cjk_script(0x4e2d) && typst.syntax.is_cjk_script(0x3042) && !typst.syntax.is_cjk_script('a')
+}
+
+test "lexer: units and code point escapes" {
+    assert typst.syntax.is_unit("pt") && typst.syntax.is_unit("em") && typst.syntax.is_unit("%") && typst.syntax.is_unit("fr")
+    assert !typst.syntax.is_unit("px") && !typst.syntax.is_unit("")
+    let hex: str = "41 10FFFF 110000 d800 dfff e000 g1 "
+    assert typst.syntax.is_codepoint_hex(hex, 0, 2) && typst.syntax.codepoint_from_hex(hex, 0, 2) == 0x41
+    assert typst.syntax.is_codepoint_hex(hex, 3, 9) && typst.syntax.codepoint_from_hex(hex, 3, 9) == 0x10ffff
+    assert !typst.syntax.is_codepoint_hex(hex, 10, 16)
+    assert !typst.syntax.is_codepoint_hex(hex, 17, 21) && !typst.syntax.is_codepoint_hex(hex, 22, 26)
+    assert typst.syntax.is_codepoint_hex(hex, 27, 31)
+    assert !typst.syntax.is_codepoint_hex(hex, 32, 34) && !typst.syntax.is_codepoint_hex(hex, 0, 0)
+}
+
+/// Append a length-prefixed field of a corpus.
+priv fn push_field(mut data: Vec<u8>, text: str) {
+    let len = text.len()
+    data.push((len & 0xff).to_u8())
+    data.push(((len >> 8) & 0xff).to_u8())
+    data.push(((len >> 16) & 0xff).to_u8())
+    data.push(((len >> 24) & 0xff).to_u8())
+    for i in 0..len { data.push(text.byte(i)) }
+}
+
+/// A corpus with one case. With `honest` unset, its math dump is wrong.
+priv fn tiny_corpus(honest: bool) -> Vec<u8> {
+    let text: str = "*a* e\u{301}"
+    let data: Vec<u8> = []
+    for byte in [0x54u8, 0x59, 0x50, 0x42, 0x4c, 0x44, 0x02, 0x0a] { data.push(byte) }
+    for byte in [1u8, 0, 0, 0] { data.push(byte) }
+    push_field(mut data, "tiny")
+    push_field(mut data, text)
+    push_field(mut data, typst.syntax.dump(typst.syntax.parse(text)))
+    push_field(mut data, typst.syntax.dump(typst.syntax.parse_code(text)))
+    push_field(mut data, if honest { typst.syntax.dump(typst.syntax.parse_math(text)) } else { "Math 0\n" })
+    push_field(mut data, "0 1 2 3 4 ")
+    data
+}
+
+test "corpus: a matching case is counted and a differing one is reported" {
+    let good = typst.syntax.corpus.compare(tiny_corpus(true), false) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert good.ok() && good.cases == 1 && good.trees == 3 && good.matched == 3 && good.log.is_empty()
+    assert good.summary() == "cases=1 trees=3 matched=3 mismatched=0 grapheme_mismatches=0 inconsistent=0 lossy=0"
+
+    let bad = typst.syntax.corpus.compare(tiny_corpus(false), false) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert !bad.ok() && bad.matched == 2 && bad.mismatched == 1
+    assert bad.log.contains("MISMATCH [math] tiny") && bad.log.contains("  rust  Math 0")
+}
+
+test "corpus: truncated, extended and foreign data is refused" {
+    let data = tiny_corpus(true)
+    // Every proper prefix is malformed, and so is trailing garbage.
+    let cuts: Vec<u64> = [0, 3, 8, 11, 12, 14, 20, 40, data.len() - 1]
+    for cut in cuts {
+        let refused = false
+        let _ = typst.syntax.corpus.compare(data.slice(0, cut), false) catch {
+            std.Malformed { at: _ } => {
+                refused = true
+                typst.syntax.corpus.Report {}
+            }
+        }
+        assert refused
+    }
+
+    let longer = data.clone()
+    longer.push(0)
+    let refused = false
+    let _ = typst.syntax.corpus.compare(longer, false) catch {
+        std.Malformed { at: _ } => {
+            refused = true
+            typst.syntax.corpus.Report {}
+        }
+    }
+    assert refused
+
+    // A different format version.
+    let other = data.clone()
+    other[6] = 1
+    refused = false
+    let _ = typst.syntax.corpus.texts(other) catch {
+        std.Malformed { at: _ } => {
+            refused = true
+            let none: Vec<str> = []
+            none
+        }
+    }
+    assert refused
+}
+
+test "corpus: texts and timing" {
+    let texts = typst.syntax.corpus.texts(tiny_corpus(true)) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert texts.len() == 1 && texts[0] == "*a* e\u{301}"
+    let timing = typst.syntax.corpus.bench(texts, 2)
+    assert timing.texts == 1 && timing.bytes == 7
+    assert typst.syntax.corpus.grapheme_boundaries(texts[0]) == "0 1 2 3 4 "
+}
+
+test "character classes: data of the wrong size is refused" {
+    let refused = false
+    let _ = typst.syntax.corpus.compare_classes([0, 0, 0, 0]) catch {
+        std.Malformed { at: _ } => {
+            refused = true
+            typst.syntax.corpus.ClassReport {}
+        }
+    }
+    assert refused
+}
+
+test "grapheme break tests: the format of the Unicode Character Database" {
+    // A base with a combining mark is one cluster; CR LF is one; LF CR is two.
+    let lines: str = "# a comment\n\u{f7} 0061 \u{d7} 0301 \u{f7} 0062 \u{f7}\t# trailing comment\n\n\u{f7} 000D \u{d7} 000A \u{f7}\r\n\u{f7} 000A \u{f7} 000D \u{f7}\n"
+    let passing = typst.syntax.corpus.compare_breaks(lines) catch {
+        std.Malformed { at: _ } => {
+            assert false
+            return
+        }
+    }
+    assert passing.tests == 3 && passing.failed == 0 && passing.log.is_empty()
+
+    // Claiming a boundary inside CR LF is reported, with the line number.
+    let failing = typst.syntax.corpus.compare_breaks("\n\u{f7} 000D \u{f7} 000A \u{f7}\n") catch {
+        std.Malformed { at: _ } => {
+            assert false
+            return
+        }
+    }
+    assert failing.tests == 1 && failing.failed == 1 && failing.log.contains("in line 2:")
+
+    for bad in ["", "# only comments\n", "\u{f7} xyz \u{f7}\n", "\u{f7} D800 \u{f7}\n", "\u{f7} 110000 \u{f7}\n"] {
+        let refused = false
+        let _ = typst.syntax.corpus.compare_breaks(bad) catch {
+            std.Malformed { at: _ } => {
+                refused = true
+                typst.syntax.corpus.BreakReport {}
+            }
+        }
+        assert refused
+    }
+}
+
+test "graphemes: Indic conjuncts need a leading consonant" {
+    // Consonant, linker, consonant, vowel sign: one cluster.
+    let joined = "\u{915}\u{94D}\u{937}\u{93F}"
+    assert typst.syntax.grapheme_end(joined, 0, joined.len()) == joined.len()
+    // Without the leading consonant, the linker stands alone.
+    assert typst.syntax.grapheme_end(joined, 3, joined.len()) == 6
+}
+
+test "graphemes: flags pair up and emoji join at ZWJ" {
+    let flags = "\u{1F1E9}\u{1F1EA}\u{1F1EB}"
+    assert typst.syntax.grapheme_end(flags, 0, flags.len()) == 8
+    let family = "\u{1F468}\u{200D}\u{1F469}x"
+    assert typst.syntax.grapheme_end(family, 0, family.len()) == family.len() - 1
+    assert typst.syntax.grapheme_end("\r\nx", 0, 3) == 2
+}
+
+test "positions: lines and columns (vectors shared with the oracle's tests)" {
+    let text: str = "a\r\nb\u{e9}\n\rc\u{2028}d\u{85}\u{b}\u{c}e\r"
+    // Byte offset, line, column.
+    let expected: Vec<u64> = [0, 0, 0, 1, 0, 1, 2, 0, 2, 3, 1, 0, 4, 1, 1, 6, 1, 2, 7, 2, 0, 8, 3, 0, 9, 3, 1, 12, 4, 0, 13, 4, 1, 15, 5, 0, 16, 6, 0, 17, 7, 0, 18, 7, 1, 19, 8, 0]
+    let i: u64 = 0
+    while i < expected.len() {
+        assert typst.syntax.line_column(text, expected[i]) == typst.syntax.Position { line: expected[i + 1], column: expected[i + 2] }
+        i += 3
+    }
+    assert typst.syntax.line_column("", 0) == typst.syntax.Position { line: 0, column: 0 }
+}
+
+test "report: one line per diagnostic, errors first, hints below" {
+    let text: str = "a ```C++ x```\n#let x = (1 pt)\n"
+    let out = typst.syntax.report("f.typ", text, typst.syntax.diagnostics(typst.syntax.parse(text)))
+    let lines = out.split("\n")
+    assert lines.len() == 8 && lines[7] == ""
+    assert lines[0] == "f.typ:2:13: error: expected comma, but found numeric suffix"
+    assert lines[1] == "  hint: if you meant to use a unit, try `1pt` instead"
+    assert lines[2] == "f.typ:1:6: warning: no whitespace between language tag and raw text"
+    assert lines[3].starts_with("  hint: currently, Typst is treating `C` as the language tag")
+    assert typst.syntax.report("f.typ", "ok", typst.syntax.diagnostics(typst.syntax.parse("ok"))) == ""
+}
