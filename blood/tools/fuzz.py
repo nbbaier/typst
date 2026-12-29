@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """Generate adversarial parser inputs for the differential test.
 
-Usage: fuzz.py <typst-tests-suite-dir> <out-dir> [count] [seed]
+Writes one `.typ` file per case. The differential test parses every case as
+markup, code and math, so each strategy exercises all three modes:
 
-Writes one `.typ` file per case: mutated snippets of the Typst test suite,
-random token soup, deeply nested input and Unicode edge cases (in all three
-modes, as the differential test parses every case as markup, code and math). The output is
-deterministic for a given seed.
+- snippets of the Typst test suite with characters mutated, two snippets
+  spliced together, or lines re-indented, reordered and given other line
+  endings (list, enum and term items depend on columns);
+- snippets wrapped in a construct that switches the mode;
+- random token soup;
+- deeply nested input around the parser's depth limit;
+- raw blocks, numbers and strings built from their edge cases;
+- Unicode edge cases for grapheme segmentation and character classes.
+
+The output is deterministic for a given seed.
 """
+import argparse
 import os
 import random
-import sys
 
 VOCAB = (
     "( ) [ ] { } $ # * _ ` ``` = == - -- --- + / . .. ... , ; : \" ' \\ < > @ ! ^ & | ~ % "
@@ -109,25 +116,134 @@ def nested(rng):
     return prefix + opener * n + middle + closer * max(close_count, 0)
 
 
-def main():
-    suite, out_dir = sys.argv[1], sys.argv[2]
-    count = int(sys.argv[3]) if len(sys.argv) > 3 else 20000
-    rng = random.Random(int(sys.argv[4]) if len(sys.argv) > 4 else 1)
-    base = snippets(suite)
-    os.makedirs(out_dir, exist_ok=True)
-    for i in range(count):
-        kind = rng.randrange(13)
-        if kind >= 10:
-            text = unicode_soup(rng)
-        elif kind < 5:
-            text = mutate(rng, rng.choice(base))
-        elif kind < 8:
-            text = soup(rng)
-        elif kind < 9:
-            text = nested(rng)
+def splice(rng, base):
+    a, b = rng.choice(base), rng.choice(base)
+    i = rng.randrange(len(a) + 1)
+    j = rng.randrange(len(b) + 1)
+    return a[max(0, i - 120):i] + rng.choice(["", "", " ", "\n"]) + b[j:j + 120]
+
+
+MARKERS = ["- ", "+ ", "/ ", "= ", "== ", "1. ", "12. ", "/ T: ", "-", "+", "#", "$", "// ", "] ", "  ", "\t"]
+NEWLINES = ["\n", "\n", "\n", "\r\n", "\r", "\n\n", "\u2028", "\u0085", "\u000b", "\u000c", "\u2029"]
+
+
+def lines(rng, base):
+    """Change what lines look like: indentation, markers, order, endings."""
+    rows = rng.choice(base).split("\n")
+    if len(rows) > 12:
+        start = rng.randrange(len(rows) - 12)
+        rows = rows[start:start + 12]
+    for _ in range(rng.randrange(1, 6)):
+        i = rng.randrange(len(rows))
+        op = rng.randrange(6)
+        if op == 0:
+            rows[i] = " " * rng.randrange(7) + rows[i].lstrip(" ")
+        elif op == 1:
+            rows[i] = rng.choice(MARKERS) + rows[i]
+        elif op == 2:
+            rows.insert(i, rows[rng.randrange(len(rows))])
+        elif op == 3:
+            del rows[i]
+            if not rows:
+                rows = [""]
+        elif op == 4:
+            rows[i] = "\t" + rows[i]
         else:
-            text = mutate(rng, soup(rng) + rng.choice(base)[:80])
-        with open(os.path.join(out_dir, f"fuzz{i:05}.typ"), "w", encoding="utf-8", newline="") as f:
+            rows[i] = rows[i].rstrip() + rng.choice([" ", "\\", " \\", " //", " /*"])
+    newline = rng.choice(NEWLINES)
+    if rng.randrange(3) == 0:
+        return "".join(row + rng.choice(NEWLINES) for row in rows)
+    return newline.join(rows)
+
+
+WRAPPERS = [
+    ("$", "$"), ("$ ", " $"), ("#{", "}"), ("#[", "]"), ("#(", ")"), ("```", "```"), ("```typ\n", "\n```"),
+    ("`", "`"), ("*", "*"), ("_", "_"), ("#f(", ")"), ("#f[", "]"), ("#let x = ", ""), ("/*", "*/"), ("// ", ""),
+    ("#if x {", "} else {"), ("#for x in ", " {}"), ("#show: ", ""), ("#set f(", ")"), ("#import \"a\": ", ""),
+    ("= ", ""), ("- ", ""), ("/ ", ": x"), ("\"", "\""), ("<", ">"), ("@", ""), ("#context ", ""), ("$f(", ")$"),
+    ("#(x) => ", ""), ("#let (", ") = x"), ("\ufeff", ""), ("#!", "\n"), ("#x.", ""), ("$x_(", ")^(y)$"),
+]
+
+
+def wrap(rng, base):
+    text = rng.choice(base)
+    start = rng.randrange(len(text))
+    body = text[start:start + rng.randrange(1, 80)]
+    for _ in range(rng.randrange(1, 4)):
+        opener, closer = rng.choice(WRAPPERS)
+        body = opener + body + rng.choice([closer, closer, closer, ""])
+    return body
+
+
+def raw(rng):
+    ticks = "`" * rng.choice([1, 1, 2, 3, 3, 3, 4, 5, 6])
+    lang = rng.choice(["", "", "rust", "C++", "py ", "é", "_a-b", "1", "typ\n", "\n", " ", "`"])
+    rows = [rng.choice(["", " ", "  ", "    ", "\t", " \t"]) + rng.choice(["x", "", "fn main() {}", "`", "``", "é", " ", "```", "\\", "$", "*/"])
+            for _ in range(rng.randrange(0, 5))]
+    body = rng.choice(NEWLINES + ["", " "]).join(rows)
+    close = rng.choice([ticks, ticks, ticks, "", ticks + "`", ticks[1:], " " + ticks, "\n" + ticks, "\n  " + ticks])
+    return rng.choice(["", "", "a ", "#", "$", "- ", "#f("]) + ticks + lang + body + close + rng.choice(["", "", " b", "`", ")"])
+
+
+NUMBER_PARTS = ["0", "1", "9", "12", ".", ".", "e", "E", "+", "-", "x", "b", "o", "0x", "0b", "0o", "f", "F", "g", "_",
+                "pt", "mm", "cm", "in", "em", "fr", "deg", "rad", "%", "px", "..", "é", "١"]
+
+
+def number(rng):
+    literal = "".join(rng.choice(NUMBER_PARTS) for _ in range(rng.randrange(1, 7)))
+    return rng.choice(["#", "#(", "#f(", "#{", "$", "$x_", "#x.", "#(a: ", ""]) + literal + rng.choice(["", "", ")", "}", "$", " x", ".y", "(z)", "[w]"])
+
+
+STRING_PARTS = ["a", " ", "\\\"", "\\\\", "\\n", "\\r", "\\t", "\\u{41}", "\\u{}", "\\u{110000}", "\\u{d800}", "\\u{1F600}",
+                "\\u{", "\\u", "\\", "\n", "é", "$", "#", "\\x", "\\u{00000041}", "\\u{g}", "\\u{41", "}"]
+
+
+def string(rng):
+    body = "".join(rng.choice(STRING_PARTS) for _ in range(rng.randrange(0, 8)))
+    return rng.choice(["#", "#(", "#f(", "$", "$f(", "#import ", "#let x = "]) + "\"" + body + rng.choice(["\"", "\"", "\"", ""]) + rng.choice(["", ")", "$", ": a"])
+
+
+def case(rng, base):
+    kind = rng.randrange(24)
+    if kind < 6:
+        return mutate(rng, rng.choice(base))
+    if kind < 9:
+        return soup(rng)
+    if kind < 10:
+        return nested(rng)
+    if kind < 11:
+        return mutate(rng, soup(rng) + rng.choice(base)[:80])
+    if kind < 14:
+        return unicode_soup(rng)
+    if kind < 16:
+        return splice(rng, base)
+    if kind < 19:
+        return lines(rng, base)
+    if kind < 21:
+        return wrap(rng, base)
+    if kind < 22:
+        return raw(rng)
+    if kind < 23:
+        return number(rng)
+    return string(rng)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("suite", help="directory of Typst files to take snippets from, e.g. tests/suite")
+    parser.add_argument("out_dir", help="directory to write the cases to")
+    parser.add_argument("count", nargs="?", type=int, default=20000, help="number of cases (default: 20000)")
+    parser.add_argument("seed", nargs="?", type=int, default=1, help="seed of the random generator (default: 1)")
+    args = parser.parse_args()
+
+    rng = random.Random(args.seed)
+    base = snippets(args.suite)
+    if not base:
+        parser.error("no .typ files with content in " + args.suite)
+    os.makedirs(args.out_dir, exist_ok=True)
+    for i in range(args.count):
+        text = case(rng, base)
+        with open(os.path.join(args.out_dir, f"fuzz{i:05}.typ"), "w", encoding="utf-8", newline="") as f:
             f.write(text)
 
 
