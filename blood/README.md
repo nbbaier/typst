@@ -1,7 +1,7 @@
 # Typst's parser in Blood
 
 An experimental port of Typst's parser (`crates/typst-syntax`) to
-[Blood](https://github.com/anomalyco/blood) (written against Blood 0.0.25),
+[Blood](https://github.com/anomalyco/blood) (written against Blood 0.0.26),
 checked against the Rust parser tree by tree. It is the first stage of the
 [roadmap to Typst in Blood](https://github.com/nbbaier/typst/issues/1).
 
@@ -33,7 +33,8 @@ consonant even when no consonant precedes the linker).
 
 ## Using it
 
-Run these from this directory, with `blood` 0.0.25 on the `PATH`.
+Run these from this directory. `package.blood` pins the version of `blood`
+(0.0.26), which any `blood` on the `PATH` switches to if it is installed.
 
 Report the syntax errors and warnings of files, as
 `<file>:<line>:<column>: error: <message>`. The exit status is 1 if any file
@@ -62,8 +63,8 @@ at the first one that fails:
 
 It runs, in order:
 
-1. the oracle's own tests, and a check that the oracle is built with the
-   dependency versions Typst's `Cargo.lock` pins;
+1. the oracle's own tests and lints, and a check that the oracle is built
+   with the dependency versions Typst's `Cargo.lock` pins;
 2. `blood check`, `blood lint` (which must report nothing) and `blood test`;
 3. that the generated files are what their generators produce;
 4. the character classes the lexer uses, compared with Rust's for every code
@@ -71,13 +72,18 @@ It runs, in order:
 5. every `.typ` file in `tests/suite`, `tests/packages` and `docs`: each file
    and each test case in it is parsed as markup, as code and as math, and the
    dump of the tree and its diagnostics must be identical to the Rust
-   parser's.
+   parser's;
+6. the same for 30,000 fuzzed inputs.
 
-To add fuzzed inputs to that (30,000 by default; a count and a seed can
-follow):
+For another number of fuzzed inputs, optionally from another seed, or for
+none:
 
 ```bash
-./check.sh --fuzz
+./check.sh --fuzz 100000 42
+```
+
+```bash
+./check.sh --no-fuzz
 ```
 
 `tools/fuzz.py --help` lists what the fuzzer generates.
@@ -108,7 +114,8 @@ cases=4255 trees=12765 matched=12765 mismatched=0 grapheme_mismatches=0 inconsis
   not a failure, because the Rust parser builds such trees too (see below).
   `--verbose` after the corpus file names them.
 
-Any of the first three makes the exit status 1.
+Any of the first three makes the exit status 1, and so does a corpus without
+cases.
 
 ### The steps by hand
 
@@ -162,15 +169,8 @@ poor guide here and timings taken in turns are a better one.
 
 The tree of a raw block is missing the whitespace of its first line if that
 line and the line with the closing backticks are both blank and nothing lies
-between them. For the eight bytes
-
-````
-``` 
-```
-````
-
-(a space follows the opening backticks) both parsers return a tree that is
-seven bytes long. In `blocky_raw` of `lexer.rs`, the final trimmed node takes
+between them. For the eight bytes `` "``` \n```" `` (`\n` is a newline) both
+parsers return a tree that is seven bytes long. In `blocky_raw` of `lexer.rs`, the final trimmed node takes
 the text after the cursor, which by then has moved past that whitespace. The
 port keeps this behaviour, since matching the Rust parser exactly is what it
 is checked for; the fuzzer finds such inputs and the comparison counts them

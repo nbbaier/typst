@@ -33,6 +33,16 @@ CASES = [
      "#if x [a] else [b]\n#f\n.g()\n#let y = 1\n  + 2\n- a\n b\n$ a \n b $ *a\n\nb*"),
     ("markup", "comments, comparisons, assignments and literals",
      "#!shebang\n// line\n/* block /* nested */ */\n#{ a == b; a < b; a <= b; a > b; a += 1; a -= 1; a *= 1; a /= 1; none; auto; 1.5d; (\"k\": 1); include \"a.typ\" }\n$ arrow.r.long $"),
+    ("markup", "duplicate keys with escapes",
+     r'#("\r": 1, "\u{d}": 2, "\u{41}": 3, "A": 4, "\u{42}": 5, "B}": 6)'),
+    # One below and one at the limit of an `i64`. Only a suffix makes the lexer
+    # tell the two apart.
+    ("code", "integers at the limit",
+     "0x7fffffffffffffff%\n0x8000000000000000%\n0o777777777777777777777pt\n0o1000000000000000000000pt\n0b" + "1" * 63 + "pt\n0b1" + "0" * 63 + "pt\n0b" + "1" * 63 + "x\n0b1" + "0" * 63 + "x"),
+    ("markup", "enum markers at the limit",
+     "18446744073709551615. a\n18446744073709551616. b\n99999999999999999999. c"),
+    ("markup", "raw blocks indented with multi-byte whitespace",
+     "```\n\u3000\u3000a\n\u3000 b\n\u00a0\u3000\u3000c\n\u3000```"),
     # The Rust parser drops the space after the opening backticks here, so its
     # tree is one byte shorter than the text. The port does the same.
     ("markup", "a raw block whose tree loses a byte",

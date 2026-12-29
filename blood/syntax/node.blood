@@ -5,22 +5,25 @@
 // one, and positions are recomputed from lengths where they are needed.
 namespace typst.syntax
 
+/// A half-open byte range.
+@derive(Copy, Eq)
+pub struct Range {
+    start: u64
+    end: u64
+}
+
 /// A hint on an error or warning, optionally targeting a sub-range of the
 /// node's text (relative to the node's start).
 pub struct Hint {
     text: str
-    ranged: bool = false
-    start: u64 = 0
-    end: u64 = 0
+    range: Option<Range> = .None
 }
 
 /// A warning attached to a node, optionally targeting a sub-range of the
 /// node's text (relative to the node's start).
 pub struct Warning {
     message: str
-    ranged: bool = false
-    start: u64 = 0
-    end: u64 = 0
+    range: Option<Range> = .None
     hints: Vec<Hint> = []
 }
 
@@ -86,7 +89,7 @@ pub fn Node.warn(mut n: Node, message: view str) {
 /// Add a warning around this node at a particular sub-range of its text.
 pub fn Node.warn_at(mut n: Node, start: u64, end: u64, message: view str) {
     assert start < end && end <= n.len
-    n.push_warning(Warning { message: message.to_owned(), ranged: true, start, end })
+    n.push_warning(Warning { message: message.to_owned(), range: .Some(Range { start, end }) })
 }
 
 /// Add a user-presentable hint to an existing error or warning. Traps if
@@ -98,7 +101,7 @@ pub fn Node.hint(mut n: Node, hint: view str) {
 /// Add a hint to an existing error or warning at a sub-range of the text.
 pub fn Node.hint_at(mut n: Node, start: u64, end: u64, hint: view str) {
     assert start < end && end <= n.len
-    n.push_hint(Hint { text: hint.to_owned(), ranged: true, start, end })
+    n.push_hint(Hint { text: hint.to_owned(), range: .Some(Range { start, end }) })
 }
 
 priv fn Node.push_warning(mut n: Node, move warning: Warning) {
@@ -132,32 +135,58 @@ priv fn Node.take_problems(mut n: Node) -> Problems {
     }
 }
 
-/// Append the full text of the node to `out`.
-pub fn Node.push_full_text(n: Node, mut out: str) {
-    if n.inner {
-        for child in n.children { child.push_full_text(mut out) }
-    } else {
-        out.push(n.text)
+/// A node still to be visited by a walk over a tree.
+///
+/// Trees can be far deeper than `MAX_DEPTH`: that bounds the parser's own
+/// recursion, but each operator of `1+1+...` nests the tree once more. So
+/// walks keep a stack of these instead of recursing.
+@derive(Copy)
+priv struct Visit {
+    node: view Node
+    /// The number of ancestors of the node.
+    depth: u64
+    /// The byte offset of the node in the text of the tree.
+    offset: u64
+}
+
+/// Schedule the children of a visited node, so that they come next and in
+/// order.
+priv fn push_children(mut stack: Vec<Visit>, visit: Visit) {
+    let offset = visit.offset
+    for child in visit.node.children { offset += child.len }
+    let i = visit.node.children.len()
+    while i > 0 {
+        i -= 1
+        offset -= visit.node.children[i].len
+        stack.push(Visit { node: visit.node.children[i], depth: visit.depth + 1, offset })
     }
 }
 
 /// The full text of the node. For an inner node this walks the tree.
 pub fn Node.full_text(n: Node) -> str {
     let out: str = ""
-    n.push_full_text(mut out)
+    let stack: Vec<Visit> = [Visit { node: n, depth: 0, offset: 0 }]
+    while stack.try_pop() is .Some(visit) {
+        if visit.node.inner { push_children(mut stack, visit) } else { out.push(visit.node.text) }
+    }
     out
 }
 
 /// Whether the lengths in the tree are consistent: a leaf or error is as
 /// long as its text, and an inner node as long as its children together.
 pub fn Node.consistent(n: Node) -> bool {
-    if !n.inner { return n.len == n.text.len() && n.children.is_empty() }
-    let sum: u64 = 0
-    for child in n.children {
-        if !child.consistent() { return false }
-        sum += child.len
+    let stack: Vec<Visit> = [Visit { node: n, depth: 0, offset: 0 }]
+    while stack.try_pop() is .Some(visit) {
+        if visit.node.inner {
+            let sum: u64 = 0
+            for child in visit.node.children { sum += child.len }
+            if sum != visit.node.len || !visit.node.text.is_empty() { return false }
+            push_children(mut stack, visit)
+        } else if visit.node.len != visit.node.text.len() || !visit.node.children.is_empty() {
+            return false
+        }
     }
-    sum == n.len && n.text.is_empty()
+    true
 }
 
 /// Convert the node to another kind.

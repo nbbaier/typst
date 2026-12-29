@@ -13,23 +13,25 @@ namespace typst.syntax
 /// Dump a tree and its diagnostics.
 pub fn dump(root: Node) -> str {
     let out: str = ""
-    dump_tree(root, 0, mut out)
+    dump_tree(root, mut out)
     let found = diagnostics(root)
     for diagnostic in found.errors { push_diagnostic(mut out, diagnostic) }
     for diagnostic in found.warnings { push_diagnostic(mut out, diagnostic) }
     out
 }
 
-priv fn dump_tree(node: Node, depth: u64, mut out: str) {
-    for _ in 0..depth { out.push(" ") }
-    out.push(node.kind.ident())
-    out.push(" ")
-    if node.inner {
-        std.text.push_u64(mut out, node.len)
-        out.push("\n")
-        for child in node.children { dump_tree(child, depth + 1, mut out) }
-    } else {
-        push_escaped(mut out, node.text)
+priv fn dump_tree(root: Node, mut out: str) {
+    let stack: Vec<Visit> = [Visit { node: root, depth: 0, offset: 0 }]
+    while stack.try_pop() is .Some(visit) {
+        for _ in 0..visit.depth { out.push(" ") }
+        out.push(visit.node.kind.ident())
+        out.push(" ")
+        if visit.node.inner {
+            std.text.push_u64(mut out, visit.node.len)
+            push_children(mut stack, visit)
+        } else {
+            push_escaped(mut out, visit.node.text)
+        }
         out.push("\n")
     }
 }
@@ -42,7 +44,7 @@ priv fn push_diagnostic(mut out: str, diagnostic: Diagnostic) {
     out.push("\n")
     for hint in diagnostic.hints {
         out.push(" H")
-        if hint.ranged { push_range(mut out, hint.start, hint.end) }
+        if hint.range is .Some(range) { push_range(mut out, range.start, range.end) }
         out.push(" ")
         push_escaped(mut out, hint.text)
         out.push("\n")

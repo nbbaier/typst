@@ -11,6 +11,15 @@ namespace typst.syntax
 // Picked by gut feeling.
 const MAX_DEPTH: u64 = 256
 
+/// Parses a text as the top level of the given mode.
+pub fn parse_as(text: str, mode: Mode) -> Node {
+    match mode {
+        .Markup => parse(text)
+        .Code => parse_code(text)
+        .Math => parse_math(text)
+    }
+}
+
 /// Parses a source file as top-level markup.
 pub fn parse(text: str) -> Node {
     let p = Parser.new(text, Mode.Markup)
@@ -1170,8 +1179,8 @@ priv fn str_value(text: str) -> str {
             while at < end && is_ascii_hexdigit(text.byte(at).to_u32()) { at += 1 }
             let hex_end = at
             if at < end && text.byte(at) == '}' { at += 1 }
-            if is_codepoint_hex(text, hex_start, hex_end) {
-                std.text.push_scalar(mut out, codepoint_from_hex(text, hex_start, hex_end))
+            if codepoint_from_hex(text, hex_start, hex_end) is .Some(c) {
+                std.text.push_scalar(mut out, c)
             } else {
                 out.push(text[start..at])
             }
@@ -1531,9 +1540,6 @@ priv struct Parser {
     ///
     /// When wrapping, this is _not_ included in the wrapped nodes.
     token: Token
-    /// Whether the parser has the expected set of open/close delimiters. This
-    /// only ever transitions from `true` to `false`.
-    balanced: bool
     /// Nodes representing the concrete syntax tree of previously parsed text.
     /// In Code and Math, includes previously parsed trivia, but not `token`.
     nodes: Vec<Node>
@@ -1557,10 +1563,9 @@ priv struct Token {
     n_trivia: u64
     /// Whether this token's preceding trivia contained a newline.
     newline: bool
-    /// Whether the newline reports the column of the start of the next token
-    /// in its line, and that column. Only set if `newline`.
-    has_column: bool
-    column: u64
+    /// The column of the start of the token in its line, if the newline
+    /// reports one. Only set if `newline`.
+    column: Option<u64>
     /// Whether any of our newlines were paragraph breaks. Only set if `newline`.
     parbreak: bool
     /// The index into the text of the start of our current token (the end is
@@ -1587,7 +1592,7 @@ priv enum AtNewline {
 }
 
 /// Whether to stop at a newline or continue based on the current context.
-priv fn AtNewline.stop_at(mode: AtNewline, has_column: bool, column: u64, parbreak: bool, kind: Kind) -> bool {
+priv fn AtNewline.stop_at(mode: AtNewline, column: Option<u64>, parbreak: bool, kind: Kind) -> bool {
     match mode {
         .Continue => false
         .Stop => true
@@ -1596,7 +1601,7 @@ priv fn AtNewline.stop_at(mode: AtNewline, has_column: bool, column: u64, parbre
         // When there is no column, the newline doesn't start a column, and we
         // continue parsing. This may happen on the boundary of syntax modes,
         // since we only report a column in Markup.
-        .RequireColumn(min_col) => has_column && column <= min_col
+        .RequireColumn(min_col) => if column is .Some(c) { c <= min_col } else { false }
     }
 }
 
@@ -1629,11 +1634,11 @@ priv struct Checkpoint {
 
 /// Create a new parser for the text in the given syntax mode.
 priv fn Parser.new(text: str, mode: Mode) -> Parser {
-    let placeholder = Token { kind: Kind.End, node: Node.leaf(Kind.End, ""), n_trivia: 0, newline: false, has_column: false, column: 0, parbreak: false, start: 0, prev_end: 0 }
+    let placeholder = Token { kind: Kind.End, node: Node.leaf(Kind.End, ""), n_trivia: 0, newline: false, column: .None, parbreak: false, start: 0, prev_end: 0 }
     // Room for a node per eight bytes of text spares most regrowth of the
     // node stack: measured, a sixteenth is worse and a quarter no better.
     let nodes: Vec<Node> = Vec.with_capacity(text.len() / 8 + 16)
-    let p = Parser { lexer: Lexer.new(text, mode), nl_mode: .Continue, token: move placeholder, balanced: true, nodes: move nodes, memo: [], depth: 0 }
+    let p = Parser { lexer: Lexer.new(text, mode), nl_mode: .Continue, token: move placeholder, nodes: move nodes, memo: [], depth: 0 }
     p.token = p.lex()
     p
 }
@@ -1669,11 +1674,7 @@ priv fn Parser.had_newline(p: Parser) -> bool { p.token.newline }
 /// The number of characters until the most recent newline from the start of
 /// the current token. Uses a cached value from the newline mode if present.
 priv fn Parser.current_column(p: Parser) -> u64 {
-    if p.token.newline && p.token.has_column {
-        p.token.column
-    } else {
-        p.lexer.column(p.token.start)
-    }
+    if p.token.column is .Some(column) { column } else { p.lexer.column(p.token.start) }
 }
 
 /// The current token's text.
@@ -1810,7 +1811,7 @@ priv fn Parser.exit_nl(mut p: Parser, previous: AtNewline, mode: AtNewline) {
     if p.token.newline && mode != previous {
         // Restore our actual token's kind or insert a fake end.
         let actual_kind = p.token.node.kind
-        if previous.stop_at(p.token.has_column, p.token.column, p.token.parbreak, actual_kind) {
+        if previous.stop_at(p.token.column, p.token.parbreak, actual_kind) {
             p.token.kind = Kind.End
         } else {
             p.token.kind = actual_kind
@@ -1839,21 +1840,17 @@ priv fn Parser.lex(mut p: Parser) -> Token {
 
     let kind = node.kind
     let newline = space_with_newline || parbreak
-    let has_column = false
-    let column: u64 = 0
+    let column: Option<u64> = .None
     if newline {
-        if p.lexer.mode == Mode.Markup {
-            has_column = true
-            column = p.lexer.column(start)
-        }
-        if p.nl_mode.stop_at(has_column, column, parbreak, kind) {
+        if p.lexer.mode == Mode.Markup { column = .Some(p.lexer.column(start)) }
+        if p.nl_mode.stop_at(column, parbreak, kind) {
             // Insert a temporary `Kind.End` to halt the parser.
             // The actual kind will be restored from `node` later.
             kind = Kind.End
         }
     }
 
-    Token { kind, node: move node, n_trivia, newline, has_column, column, parbreak, start, prev_end }
+    Token { kind, node: move node, n_trivia, newline, column, parbreak, start, prev_end }
 }
 
 // The memoization interface.
@@ -1905,7 +1902,6 @@ priv fn Parser.expect(mut p: Parser, kind: Kind) -> bool {
         p.eat()
         p.nodes[index].expected(kind.name())
     } else {
-        p.balanced = p.balanced && !kind.is_grouping()
         p.expected(kind.name())
     }
     at
@@ -1957,7 +1953,6 @@ priv fn Parser.hint(mut p: Parser, hint: str) {
 /// unexpected.
 priv fn Parser.unexpected(mut p: Parser) {
     p.trim_errors()
-    p.balanced = p.balanced && !p.token.kind.is_grouping()
     let index = p.nodes.len()
     p.eat()
     p.nodes[index].unexpected()

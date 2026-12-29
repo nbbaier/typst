@@ -1023,6 +1023,137 @@ $ arrow.r.long $"#
     assert typst.syntax.dump(typst.syntax.parse(text)) == expected
 }
 
+test "markup: duplicate keys with escapes" {
+    let text = r#"#("\r": 1, "\u{d}": 2, "\u{41}": 3, "A": 4, "\u{42}": 5, "B}": 6)"#
+    let expected = r##"Markup 65
+ Hash "#"
+ Dict 64
+  LeftParen "("
+  Keyed 7
+   Str "\"\\r\""
+   Colon ":"
+   SpaceNoNewline " "
+   Int "1"
+  Comma ","
+  SpaceNoNewline " "
+  Keyed 10
+   Error "\"\\u{d}\""
+   Colon ":"
+   SpaceNoNewline " "
+   Int "2"
+  Comma ","
+  SpaceNoNewline " "
+  Keyed 11
+   Str "\"\\u{41}\""
+   Colon ":"
+   SpaceNoNewline " "
+   Int "3"
+  Comma ","
+  SpaceNoNewline " "
+  Keyed 6
+   Error "\"A\""
+   Colon ":"
+   SpaceNoNewline " "
+   Int "4"
+  Comma ","
+  SpaceNoNewline " "
+  Keyed 11
+   Str "\"\\u{42}\""
+   Colon ":"
+   SpaceNoNewline " "
+   Int "5"
+  Comma ","
+  SpaceNoNewline " "
+  Keyed 7
+   Str "\"B}\""
+   Colon ":"
+   SpaceNoNewline " "
+   Int "6"
+  RightParen ")"
+E 11..18 "duplicate key: \r"
+E 36..39 "duplicate key: A"
+"##
+    assert typst.syntax.dump(typst.syntax.parse(text)) == expected
+}
+
+test "code: integers at the limit" {
+    let text = r#"0x7fffffffffffffff%
+0x8000000000000000%
+0o777777777777777777777pt
+0o1000000000000000000000pt
+0b111111111111111111111111111111111111111111111111111111111111111pt
+0b1000000000000000000000000000000000000000000000000000000000000000pt
+0b111111111111111111111111111111111111111111111111111111111111111x
+0b1000000000000000000000000000000000000000000000000000000000000000x"#
+    let expected = r#"Code 364
+ Error "0x7fffffffffffffff%"
+ SpaceWithNewline "\n"
+ Numeric "0x8000000000000000%"
+ SpaceWithNewline "\n"
+ Error "0o777777777777777777777pt"
+ SpaceWithNewline "\n"
+ Numeric "0o1000000000000000000000pt"
+ SpaceWithNewline "\n"
+ Error "0b111111111111111111111111111111111111111111111111111111111111111pt"
+ SpaceWithNewline "\n"
+ Numeric "0b1000000000000000000000000000000000000000000000000000000000000000pt"
+ SpaceWithNewline "\n"
+ Error "0b111111111111111111111111111111111111111111111111111111111111111x"
+ SpaceWithNewline "\n"
+ Error "0b1000000000000000000000000000000000000000000000000000000000000000x"
+E 0..19 "hexadecimal numbers cannot have a suffix"
+ H "try using a normal base 10 number: `9223372036854775807%`"
+E 40..65 "octal numbers cannot have a suffix"
+ H "try using a normal base 10 number: `9223372036854775807pt`"
+E 93..160 "binary numbers cannot have a suffix"
+ H "try using a normal base 10 number: `9223372036854775807pt`"
+E 230..296 "binary numbers cannot have a suffix"
+ H "invalid number suffix: `x`"
+E 297..364 "invalid binary number: `0b1000000000000000000000000000000000000000000000000000000000000000`"
+ H "invalid number suffix: `x`"
+"#
+    assert typst.syntax.dump(typst.syntax.parse_code(text)) == expected
+}
+
+test "markup: enum markers at the limit" {
+    let text = r#"18446744073709551615. a
+18446744073709551616. b
+99999999999999999999. c"#
+    let expected = r#"Markup 71
+ EnumItem 23
+  EnumMarker "18446744073709551615."
+  SpaceNoNewline " "
+  Markup 1
+   Text "a"
+ SpaceWithNewline "\n"
+ Text "18446744073709551616. b"
+ SpaceWithNewline "\n"
+ Text "99999999999999999999. c"
+"#
+    assert typst.syntax.dump(typst.syntax.parse(text)) == expected
+}
+
+test "markup: raw blocks indented with multi-byte whitespace" {
+    let text = r#"```
+　　a
+　 b
+ 　　c
+　```"#
+    let expected = r#"Markup 34
+ Raw 34
+  RawDelim "```"
+  RawTrimmed "\n　"
+  Text "　a"
+  RawTrimmed "\n　"
+  Text " b"
+  RawTrimmed "\n "
+  Text "　　c"
+  RawTrimmed "\n　"
+  RawDelim "```"
+"#
+    assert typst.syntax.dump(typst.syntax.parse(text)) == expected
+}
+
 test "markup: a raw block whose tree loses a byte" {
     let text = r#"``` 
 ```"#

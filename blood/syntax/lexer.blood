@@ -16,6 +16,23 @@ pub enum Mode {
     Code
 }
 
+/// The name of the mode, as the command line and the oracle spell it.
+pub fn Mode.name(mode: Mode) -> str {
+    match mode {
+        .Markup => "markup"
+        .Math => "math"
+        .Code => "code"
+    }
+}
+
+/// The mode with the given name.
+pub fn Mode.from_name(name: str) -> Option<Mode> {
+    if name == "markup" { return .Some(.Markup) }
+    if name == "math" { return .Some(.Math) }
+    if name == "code" { return .Some(.Code) }
+    .None
+}
+
 /// Splits source text into tokens.
 pub struct Lexer {
     /// The source text.
@@ -34,13 +51,6 @@ pub struct Lexer {
     err_hints: Vec<str> = []
 }
 
-/// A half-open byte range of the source text.
-@derive(Copy, Eq)
-priv struct Range {
-    a: u64
-    b: u64
-}
-
 /// The result of lexing in math: a kind, plus a finished node if the token is
 /// not a plain leaf.
 priv struct MathToken {
@@ -52,10 +62,6 @@ priv struct MathToken {
 pub fn Lexer.new(text: str, mode: Mode) -> Lexer {
     Lexer { text: text.clone(), pos: 0, limit: text.len(), mode }
 }
-
-/// The index in the string at which the last token ends and next token
-/// will start.
-pub fn Lexer.cursor(l: Lexer) -> u64 { l.pos }
 
 /// Jump to the given index in the string.
 pub fn Lexer.jump(mut l: Lexer, index: u64) { l.pos = index }
@@ -384,13 +390,11 @@ priv fn Lexer.raw(mut l: Lexer) -> Node {
     // Opening delimiter.
     let nodes: Vec<Node> = [Node.leaf(Kind.RawDelim, l.text[inner_end..end])]
 
-    let has_tag = false
-    let tag = Range { a: 0, b: 0 }
-    let has_future = false
-    let future_len: u64 = 0
+    // The language tag, and the length of the future language tag if it will
+    // differ in the next version.
+    let tag: Option<str> = .None
+    let future_len: Option<u64> = .None
     if backticks >= 3 {
-        // Lex the raw language tag and the length of the future language tag
-        // if it will differ in the next version.
         let tag_start = l.pos
         l.eat_until_fn(is_whitespace_or_backtick)
         let future_tag_len = l.pos - tag_start
@@ -400,15 +404,11 @@ priv fn Lexer.raw(mut l: Lexer) -> Node {
             l.pos = tag_start
             if l.eat_if_fn(is_id_start) {
                 l.eat_id_continue()
-                has_tag = true
-                tag = Range { a: tag_start, b: l.pos }
+                nodes.push(Node.leaf(Kind.RawLang, l.text[tag_start..l.pos]))
+                tag = .Some(l.text[tag_start..l.pos].clone())
             }
-            if !has_tag || (tag.b - tag.a) != future_tag_len {
-                has_future = true
-                future_len = future_tag_len
-            }
+            if l.pos - tag_start != future_tag_len { future_len = .Some(future_tag_len) }
         }
-        if has_tag { nodes.push(Node.leaf(Kind.RawLang, l.text[tag.a..tag.b])) }
         l.blocky_raw(mut nodes)
     } else {
         l.inline_raw(mut nodes)
@@ -420,8 +420,7 @@ priv fn Lexer.raw(mut l: Lexer) -> Node {
     l.limit = l.text.len()
 
     let raw = Node.inner(Kind.Raw, move nodes)
-    let tag_text: str = if has_tag { l.text[tag.a..tag.b] } else { "" }
-    add_raw_warnings(mut raw, backticks, has_future, future_len, has_tag, tag_text, inner_len)
+    add_raw_warnings(mut raw, backticks, future_len, tag, inner_len)
     raw
 }
 
@@ -429,8 +428,8 @@ priv fn is_whitespace_or_backtick(c: u32) -> bool { is_whitespace(c) || c == '`'
 
 /// Whether every character in the range is whitespace.
 priv fn Lexer.all_whitespace(l: Lexer, r: Range) -> bool {
-    let at = r.a
-    while at < r.b {
+    let at = r.start
+    while at < r.end {
         let d = char_at(l.text, at)
         if !is_whitespace(d.c) { return false }
         at += d.len
@@ -440,9 +439,9 @@ priv fn Lexer.all_whitespace(l: Lexer, r: Range) -> bool {
 
 /// The number of leading whitespace characters in the range.
 priv fn Lexer.leading_whitespace(l: Lexer, r: Range) -> u64 {
-    let at = r.a
+    let at = r.start
     let count: u64 = 0
-    while at < r.b {
+    while at < r.end {
         let d = char_at(l.text, at)
         if !is_whitespace(d.c) { break }
         count += 1
@@ -453,8 +452,8 @@ priv fn Lexer.leading_whitespace(l: Lexer, r: Range) -> u64 {
 
 /// Whether the range, with trailing whitespace removed, ends in a backtick.
 priv fn Lexer.trimmed_ends_with_backtick(l: Lexer, r: Range) -> bool {
-    let at = r.b
-    while at > r.a {
+    let at = r.end
+    while at > r.start {
         let start = std.text.char_start_before(l.text, at)
         let c = scalar_at(l.text, start)
         if !is_whitespace(c) { return c == '`' }
@@ -520,8 +519,8 @@ priv fn Lexer.blocky_raw(mut l: Lexer, mut nodes: Vec<Node>) {
         // check must happen before we add the first line since the last and
         // first lines might be the same.
         let line = lines[last]
-        if line.b > line.a && l.text.byte(line.b - 1) == ' ' {
-            lines[last] = Range { a: line.a, b: line.b - 1 }
+        if line.end > line.start && l.text.byte(line.end - 1) == ' ' {
+            lines[last] = Range { start: line.start, end: line.end - 1 }
         }
     }
 
@@ -536,9 +535,9 @@ priv fn Lexer.blocky_raw(mut l: Lexer, mut nodes: Vec<Node>) {
             // This is the only spot we advance the scanner, but don't
             // immediately push a leaf. The rest of the function ensures we
             // will always add this text to a `RawTrimmed` later.
-            l.pos += first.b - first.a
+            l.pos += first.end - first.start
         } else {
-            let line_end = l.pos + (first.b - first.a)
+            let line_end = l.pos + (first.end - first.start)
             if l.eat_if_char(' ') {
                 // Trim a single space after the lang tag or backticks on
                 // the first line.
@@ -554,17 +553,17 @@ priv fn Lexer.blocky_raw(mut l: Lexer, mut nodes: Vec<Node>) {
     for i in 1..lines.len() {
         let line = lines[i]
         // The byte length of the first `dedent` characters of the line.
-        let at = line.a
+        let at = line.start
         let taken: u64 = 0
-        while taken < dedent && at < line.b {
+        while taken < dedent && at < line.end {
             at += char_at(l.text, at).len
             taken += 1
         }
-        let offset = at - line.a
+        let offset = at - line.start
         let _ = l.eat_newline()
         l.pos += offset
         l.push_leaf(mut nodes, Kind.RawTrimmed, mut prev)
-        l.pos += (line.b - line.a) - offset
+        l.pos += (line.end - line.start) - offset
         l.push_leaf(mut nodes, Kind.Text, mut prev)
     }
 
@@ -607,26 +606,27 @@ priv fn Lexer.inline_raw(mut l: Lexer, mut nodes: Vec<Node>) {
 /// However, this may cause some documents relying on the behavior of raw
 /// text starting like `C++` or `++C` to change, so we are giving a warning
 /// for those cases.
-priv fn add_raw_warnings(mut raw: Node, backticks: u64, has_future: bool, future_len: u64, has_tag: bool, tag: str, inner_len: u64) {
+priv fn add_raw_warnings(mut raw: Node, backticks: u64, future_len: Option<u64>, tag: Option<str>, inner_len: u64) {
     // Add a warning if the tag will differ in the next version.
-    if has_future {
-        if has_tag {
-            raw.warn_at(backticks, backticks + future_len, "no whitespace between language tag and raw text")
-            raw.hint("currently, Typst is treating `$tag` as the language tag")
+    if future_len is .Some(len) {
+        if tag is .Some(name) {
+            raw.warn_at(backticks, backticks + len, "no whitespace between language tag and raw text")
+            raw.hint("currently, Typst is treating `$name` as the language tag")
             raw.hint("in the next version of Typst, this will change and we will treat all text until the first whitespace as the language tag")
-            raw.hint_at(backticks, backticks + tag.len(), "if the current behavior is correct, please add a space after `$tag`")
-            raw.hint_at(backticks, backticks + tag.len(), "otherwise, add a space or newline after the initial backticks")
+            raw.hint_at(backticks, backticks + name.len(), "if the current behavior is correct, please add a space after `$name`")
+            raw.hint_at(backticks, backticks + name.len(), "otherwise, add a space or newline after the initial backticks")
         } else {
-            raw.warn_at(backticks, backticks + future_len, "no whitespace before raw text")
+            raw.warn_at(backticks, backticks + len, "no whitespace before raw text")
             raw.hint("in the next version of Typst, this text will be treated as the language tag for this element")
             raw.hint("to avoid this, add a space after the initial backticks")
         }
-    } else if has_tag && inner_len == tag.len() {
+    } else if tag is .Some(name) {
+        if inner_len != name.len() { return }
         // Empty with no tag/ws is only possible with exactly two backticks,
         // which is handled by the caller.
         raw.warn("empty raw text")
-        raw.hint("Typst is treating `$tag` as the language tag")
-        raw.hint_at(backticks, backticks + tag.len(), "to treat this as text, add a space after the initial backticks")
+        raw.hint("Typst is treating `$name` as the language tag")
+        raw.hint_at(backticks, backticks + name.len(), "to treat this as text, add a space after the initial backticks")
     }
 }
 
@@ -706,7 +706,7 @@ priv fn Lexer.backslash(mut l: Lexer) -> Kind {
             return l.error("unclosed Unicode escape sequence")
         }
 
-        if !is_codepoint_hex(l.text, hex_start, hex_end) {
+        if codepoint_from_hex(l.text, hex_start, hex_end).is_none() {
             return l.error("invalid Unicode codepoint: ${l.text[hex_start..hex_end]}")
         }
 
@@ -1238,86 +1238,80 @@ priv fn Lexer.number(mut l: Lexer, start: u64, first_c: u32) -> Kind {
     let _ = l.eat_while_fn(is_suffix_char)
     let suffix: view str = l.text[number_end..l.pos]
 
-    // The suffix: 0 for none, 1 for decimal, 2 for numeric. If it is
-    // invalid, `suffix_err` holds the error, which is used as a hint when
-    // the number is invalid too.
-    let suffix_kind: u64 = 0
-    let suffix_err: str = ""
-    let suffix_ok = true
-    if suffix.is_empty() {
-        suffix_kind = 0
-    } else if suffix == "d" {
-        suffix_kind = 1
+    // What is wrong with the suffix is used as a hint when the number is
+    // invalid too.
+    let suffix_kind: NumberSuffix = .None
+    let suffix_err: Option<str> = .None
+    if suffix == "d" {
+        suffix_kind = .Decimal
     } else if is_unit(suffix) {
-        suffix_kind = 2
-    } else {
-        suffix_ok = false
-        suffix_err = "invalid number suffix: `$suffix`"
+        suffix_kind = .Numeric
+    } else if !suffix.is_empty() {
+        suffix_err = .Some("invalid number suffix: `$suffix`")
     }
 
-    let number_ok = true
-    let number_err: str = ""
+    let number_err: Option<str> = .None
     if is_float {
         if has_exponent && exponent_digits == 0 {
             // The only invalid case should be when a float lacks digits
             // after the exponent: e.g. `1.2e`, `2.3E-`, or `1EM`.
-            number_ok = false
-            number_err = "invalid floating point number: `$number`"
-        } else if suffix_ok && suffix_kind == 1 && has_exponent {
+            number_err = .Some("invalid floating point number: `$number`")
+        } else if suffix_kind == .Decimal && has_exponent {
             // FUTURE: We would like to allow decimals to use exponent
             // syntax as well, but it isn't supported by the `rust_decimal`
             // crate.
-            number_ok = false
-            number_err = "decimal literals cannot use exponent notation"
+            number_err = .Some("decimal literals cannot use exponent notation")
         }
     } else if base != 0 {
         let name: str = if base == 16 { "hexadecimal" } else if base == 8 { "octal" } else { "binary" }
         // The `+ 2` skips the leading `0b`/`0o`/`0x`.
-        let parsed = parse_radix(l.text, start + 2, number_end, base)
-        if parsed.status == 0 {
-            if !suffix.is_empty() {
-                if suffix_ok {
-                    suffix_ok = false
-                    suffix_err = "try using a normal base 10 number: `${parsed.value}$suffix`"
+        match parse_radix(l.text, start + 2, number_end, base) {
+            .Ok(value) => {
+                if !suffix.is_empty() {
+                    if suffix_err.is_none() {
+                        suffix_err = .Some("try using a normal base 10 number: `$value$suffix`")
+                    }
+                    number_err = .Some("$name numbers cannot have a suffix")
                 }
-                number_ok = false
-                number_err = "$name numbers cannot have a suffix"
             }
-        } else if parsed.status == 1 {
-            number_ok = false
-            let article: str = if base == 8 { "an" } else { "a" }
-            number_err = "expected $article $name number"
-        } else if !suffix_ok {
-            // We're already erroring, tell them about the invalid integer
-            // first.
-            number_ok = false
-            number_err = "invalid $name number: `$number`"
+            .Err(.Empty) => {
+                let article: str = if base == 8 { "an" } else { "a" }
+                number_err = .Some("expected $article $name number")
+            }
+            .Err(.Invalid) => {
+                // If we're already erroring, tell them about the invalid
+                // integer first. Invalid digits and positive overflow errors
+                // are otherwise handled in the AST.
+                if suffix_err.is_some() { number_err = .Some("invalid $name number: `$number`") }
+            }
         }
-        // Invalid digits and positive overflow errors are otherwise handled
-        // in the AST.
     }
     // Base 10 integer errors are handled in the AST. Note that numeric suffix
     // numbers will instead parse as a float, so values too large/small for an
     // i64 won't produce errors for integers.
 
     // Return our number or write an error with helpful hints.
-    if number_ok && suffix_ok {
-        if suffix_kind == 0 {
-            if is_float { Kind.Float } else { Kind.Int }
-        } else if suffix_kind == 1 {
-            Kind.Decimal
-        } else {
-            Kind.Numeric
-        }
-    } else if !number_ok && !suffix_ok {
-        let error = l.error(number_err)
-        l.hint(suffix_err)
-        error
-    } else if !number_ok {
-        l.error(number_err)
-    } else {
-        l.error(suffix_err)
+    if number_err is .Some(message) {
+        let error = l.error(message)
+        if suffix_err is .Some(hint) { l.hint(hint) }
+        return error
     }
+    if suffix_err is .Some(message) { return l.error(message) }
+    match suffix_kind {
+        .None => if is_float { Kind.Float } else { Kind.Int }
+        .Decimal => Kind.Decimal
+        .Numeric => Kind.Numeric
+    }
+}
+
+/// What follows the digits of a number.
+@derive(Copy, Eq)
+priv enum NumberSuffix {
+    None
+    /// The `d` of a decimal.
+    Decimal
+    /// A unit.
+    Numeric
 }
 
 priv fn is_suffix_char(c: u32) -> bool { is_ascii_alphanumeric(c) || c == '%' }
@@ -1396,13 +1390,13 @@ priv fn split_newlines(text: str, from: u64, to: u64) -> Vec<Range> {
         at += d.len
         if is_newline(d.c) {
             if d.c == '\r' && at < to && text.byte(at) == '\n' { at += 1 }
-            lines.push(Range { a: start, b: end })
+            lines.push(Range { start, end })
             start = at
         }
         end = at
     }
 
-    lines.push(Range { a: start, b: to })
+    lines.push(Range { start, end: to })
     lines
 }
 
@@ -1421,25 +1415,19 @@ priv fn count_newlines(text: str, from: u64, to: u64) -> u64 {
     newlines
 }
 
-/// Whether the range holds hex digits that name a Unicode scalar value.
-pub fn is_codepoint_hex(text: str, from: u64, to: u64) -> bool {
-    if from == to { return false }
+/// The Unicode scalar value named by the hex digits in the range, if they
+/// name one.
+pub fn codepoint_from_hex(text: str, from: u64, to: u64) -> Option<u32> {
+    if from == to { return .None }
     let value: u64 = 0
     for i in from..to {
         let digit = hex_value(text.byte(i))
-        if digit > 15 { return false }
+        if digit > 15 { return .None }
         value = value * 16 + digit
-        if value > 0x10FFFF { return false }
+        if value > 0x10FFFF { return .None }
     }
-    value < 0xD800 || value > 0xDFFF
-}
-
-/// The scalar value named by the hex digits in the range. Only meaningful
-/// when `is_codepoint_hex` holds.
-pub fn codepoint_from_hex(text: str, from: u64, to: u64) -> u32 {
-    let value: u64 = 0
-    for i in from..to { value = value * 16 + hex_value(text.byte(i)) }
-    value.to_u32()
+    if value >= 0xD800 && value <= 0xDFFF { return .None }
+    .Some(value.to_u32())
 }
 
 /// The value of a hex digit, or 255 if the byte is not one.
@@ -1466,24 +1454,25 @@ priv fn fits_u64(text: str, from: u64, to: u64) -> bool {
     true
 }
 
-/// The result of parsing an integer in a base, like `i64::from_str_radix`.
-@derive(Copy)
-priv struct Radix {
-    /// 0 if valid, 1 if there were no digits, 2 if a digit was invalid or
-    /// the value overflowed.
-    status: u64
-    value: i64
+/// Why text is not an integer in some base.
+@derive(Copy, Eq)
+priv enum RadixError {
+    /// There were no digits.
+    Empty
+    /// A digit was invalid or the value overflowed.
+    Invalid
 }
 
-priv fn parse_radix(text: str, from: u64, to: u64, base: u64) -> Radix {
-    if from == to { return Radix { status: 1, value: 0 } }
+/// Parse an integer in a base, like `i64::from_str_radix`.
+priv fn parse_radix(text: str, from: u64, to: u64, base: u64) -> Result<i64, RadixError> {
+    if from == to { return .Err(.Empty) }
     let max: u64 = 9223372036854775807
     let value: u64 = 0
     for i in from..to {
         let digit = hex_value(text.byte(i))
-        if digit >= base { return Radix { status: 2, value: 0 } }
-        if value > (max - digit) / base { return Radix { status: 2, value: 0 } }
+        if digit >= base { return .Err(.Invalid) }
+        if value > (max - digit) / base { return .Err(.Invalid) }
         value = value * base + digit
     }
-    Radix { status: 0, value: value.to_i64() }
+    .Ok(value.to_i64())
 }

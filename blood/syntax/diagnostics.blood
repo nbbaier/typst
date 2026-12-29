@@ -19,10 +19,9 @@ pub struct Diagnostic {
 /// A hint on a diagnostic.
 pub struct DiagnosticHint {
     text: str
-    /// Whether the hint points at a byte range of its own, and that range.
-    ranged: bool
-    start: u64
-    end: u64
+    /// The byte range of the source text the hint points at, if it has one
+    /// of its own.
+    range: Option<Range>
 }
 
 /// The errors and warnings of a tree whose text starts at byte 0.
@@ -35,43 +34,41 @@ pub struct Diagnostics {
 /// pre-order, with the newest warning of a node first.
 pub fn diagnostics(root: Node) -> Diagnostics {
     let out = Diagnostics { errors: [], warnings: [] }
-    collect_diagnostics(root, 0, mut out)
+    let stack: Vec<Visit> = [Visit { node: root, depth: 0, offset: 0 }]
+    while stack.try_pop() is .Some(visit) {
+        collect_diagnostics(visit.node, visit.offset, mut out)
+        if visit.node.inner { push_children(mut stack, visit) }
+    }
     out
 }
 
+/// Collect the errors and warnings of a node itself.
 priv fn collect_diagnostics(node: Node, offset: u64, mut out: Diagnostics) {
-    if node.problems is .Some(boxed) {
-        let problems = boxed.view()
-        let i = problems.warnings.len()
-        while i > 0 {
-            i -= 1
-            let ranged = problems.warnings[i].ranged
-            let start = if ranged { offset + problems.warnings[i].start } else { offset }
-            let end = if ranged { offset + problems.warnings[i].end } else { offset + node.len }
-            out.warnings.push(Diagnostic { error: false, start, end, message: problems.warnings[i].message.clone(), hints: absolute_hints(problems.warnings[i].hints, offset) })
-        }
-        if node.kind == Kind.Error {
-            out.errors.push(Diagnostic { error: true, start: offset, end: offset + node.len, message: problems.message.clone(), hints: absolute_hints(problems.hints, offset) })
-        }
+    let .Some(boxed) = node.problems else { return }
+    let problems = boxed.view()
+    let whole = Range { start: offset, end: offset + node.len }
+    let i = problems.warnings.len()
+    while i > 0 {
+        i -= 1
+        let range = absolute(problems.warnings[i].range, offset) ?? whole
+        out.warnings.push(Diagnostic { error: false, start: range.start, end: range.end, message: problems.warnings[i].message.clone(), hints: absolute_hints(problems.warnings[i].hints, offset) })
     }
 
-    if node.inner {
-        let at = offset
-        for child in node.children {
-            collect_diagnostics(child, at, mut out)
-            at += child.len
-        }
+    if node.kind == Kind.Error {
+        out.errors.push(Diagnostic { error: true, start: whole.start, end: whole.end, message: problems.message.clone(), hints: absolute_hints(problems.hints, offset) })
     }
+}
+
+/// Turn a range relative to a node into one of the source text.
+priv fn absolute(range: Option<Range>, offset: u64) -> Option<Range> {
+    let .Some(r) = range else { return .None }
+    .Some(Range { start: offset + r.start, end: offset + r.end })
 }
 
 priv fn absolute_hints(hints: Vec<Hint>, offset: u64) -> Vec<DiagnosticHint> {
     let out: Vec<DiagnosticHint> = []
     for hint in hints {
-        if hint.ranged {
-            out.push(DiagnosticHint { text: hint.text.clone(), ranged: true, start: offset + hint.start, end: offset + hint.end })
-        } else {
-            out.push(DiagnosticHint { text: hint.text.clone(), ranged: false, start: 0, end: 0 })
-        }
+        out.push(DiagnosticHint { text: hint.text.clone(), range: absolute(hint.range, offset) })
     }
     out
 }

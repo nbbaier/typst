@@ -143,7 +143,7 @@ fn diagnostic(diag: &SyntaxDiagnostic, out: &mut String) {
 fn range(kind: DiagSpanKind, out: &mut String) {
     match kind {
         DiagSpanKind::Range { range, .. } => {
-            write!(out, " {}..{}", range.start, range.end).unwrap()
+            write!(out, " {}..{}", range.start, range.end).unwrap();
         }
         DiagSpanKind::Detached => {}
         DiagSpanKind::Number { .. } => panic!("unexpected numbered span"),
@@ -161,7 +161,7 @@ fn escape(text: &str, out: &mut String) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                write!(out, "\\x{:02x}", c as u32).unwrap()
+                write!(out, "\\x{:02x}", c as u32).unwrap();
             }
             c => out.push(c),
         }
@@ -368,7 +368,7 @@ fn graphemes(text: &str) -> String {
 /// by code point. Surrogates have no bits set.
 fn classes(out: &str) -> Result<(), String> {
     let mut data = Vec::with_capacity(0x110000 * 2);
-    for cp in 0..=0x10FFFFu32 {
+    for cp in 0..=0x10FFFF_u32 {
         let mut bits: u16 = 0;
         if let Some(c) = char::from_u32(cp) {
             let flags = [
@@ -425,7 +425,7 @@ fn tables(out: &str) -> Result<(), String> {
 fn table(out: &mut String, name: &str, pred: impl Fn(char) -> bool) {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     let mut start: Option<u32> = None;
-    for cp in 0..=0x10FFFFu32 {
+    for cp in 0..=0x10FFFF_u32 {
         let hit = char::from_u32(cp).is_some_and(&pred);
         match (hit, start) {
             (true, None) => start = Some(cp),

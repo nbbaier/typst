@@ -18,111 +18,118 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std
     let args = std.os.args()
     let command: str = if args.len() > 0 { args[0].clone() } else { "" }
 
-    if command == "dump" && args.len() == 3 {
-        if !(args[1] == "markup" || args[1] == "code" || args[1] == "math") {
-            return usage("unknown mode `${args[1]}`")?
-        }
-        let text = std.sys.Fs.read_text(args[2]) catch {
-            std.Malformed { at: _ } => return failure("${args[2]} is not valid UTF-8")?
-            e => return failure("cannot read $e")?
-        }
-        let root = if args[1] == "code" {
-            typst.syntax.parse_code(text)
-        } else if args[1] == "math" {
-            typst.syntax.parse_math(text)
-        } else {
-            typst.syntax.parse(text)
-        }
-        std.sys.Stdio.write_out(typst.syntax.dump(root))?
-        return 0
-    }
-
-    if command == "check" && args.len() >= 2 {
-        let errors: u64 = 0
-        let warnings: u64 = 0
-        for i in 1..args.len() {
-            let text = std.sys.Fs.read_text(args[i]) catch {
-                std.Malformed { at: _ } => return failure("${args[i]} is not valid UTF-8")?
-                e => return failure("cannot read $e")?
-            }
-            let found = typst.syntax.diagnostics(typst.syntax.parse(text))
-            errors += found.errors.len()
-            warnings += found.warnings.len()
-            std.sys.Stdio.write_out(typst.syntax.report(args[i], text, found))?
-        }
-        std.sys.Stdio.write_out("files=${args.len() - 1} errors=$errors warnings=$warnings\n")?
-        return if errors == 0 { 0 } else { 1 }
-    }
-
-    if command == "corpus" && (args.len() == 2 || (args.len() == 3 && args[2] == "--verbose")) {
-        let data = std.sys.Fs.read(args[1]) catch {
-            e => return failure("cannot read $e")?
-        }
-        let report = typst.syntax.corpus.compare(data, args.len() == 3) catch {
-            _ => return failure("${args[1]} is not a corpus file of this version")?
-        }
-        std.sys.Stdio.write_out(report.log)?
-        std.sys.Stdio.write_out("${report.summary()}\n")?
-        return if report.ok() { 0 } else { 1 }
-    }
-
-    if command == "classes" && args.len() == 2 {
-        let data = std.sys.Fs.read(args[1]) catch {
-            e => return failure("cannot read $e")?
-        }
-        let report = typst.syntax.corpus.compare_classes(data) catch {
-            _ => return failure("${args[1]} is not a class file")?
-        }
-        std.sys.Stdio.write_out(report.log)?
-        std.sys.Stdio.write_out("code_points=${report.checked} mismatched=${report.mismatched}\n")?
-        return if report.mismatched == 0 { 0 } else { 1 }
-    }
-
-    if command == "graphemes" && args.len() == 2 {
-        let tests = std.sys.Fs.read_text(args[1]) catch {
-            std.Malformed { at: _ } => return failure("${args[1]} is not valid UTF-8")?
-            e => return failure("cannot read $e")?
-        }
-        let report = typst.syntax.corpus.compare_breaks(tests) catch {
-            _ => return failure("${args[1]} is not a grapheme break test file")?
-        }
-        std.sys.Stdio.write_out(report.log)?
-        std.sys.Stdio.write_out("tests=${report.tests} failed=${report.failed}\n")?
-        return if report.failed == 0 { 0 } else { 1 }
-    }
-
-    if command == "bench" && (args.len() == 2 || args.len() == 3) {
-        let reps: u64 = 5
-        if args.len() == 3 {
-            reps = std.text.parse_u64(args[2]) catch {
-                _ => return usage("invalid repetition count `${args[2]}`")?
-            }
-            if reps == 0 { return usage("invalid repetition count `${args[2]}`")? }
-        }
-        let data = std.sys.Fs.read(args[1]) catch {
-            e => return failure("cannot read $e")?
-        }
-        let texts = typst.syntax.corpus.texts(data) catch {
-            _ => return failure("${args[1]} is not a corpus file of this version")?
-        }
-        let timing = typst.syntax.corpus.bench(texts, reps)
-        let megabytes = (timing.bytes * 3).to_f64() / 1000000.0
-        let seconds = timing.best_ns.to_f64() / 1000000000.0
-        let line: str = "texts=${timing.texts} bytes=${timing.bytes} parses=${timing.texts * 3} best_ms="
-        std.text.push_f64(mut line, seconds * 1000.0, 1)
-        line.push(" mb_per_s=")
-        std.text.push_f64(mut line, megabytes / seconds, 1)
-        line.push("\n")
-        std.sys.Stdio.write_out(line)?
-        return 0
-    }
-
+    if command == "check" && args.len() >= 2 { return check(args.slice(1, args.len()))? }
+    if command == "dump" && args.len() == 3 { return dump(args[1], args[2])? }
+    if command == "corpus" && args.len() == 2 { return corpus(args[1], false)? }
+    if command == "corpus" && args.len() == 3 && args[2] == "--verbose" { return corpus(args[1], true)? }
+    if command == "classes" && args.len() == 2 { return classes(args[1])? }
+    if command == "graphemes" && args.len() == 2 { return graphemes(args[1])? }
+    if command == "bench" && args.len() == 2 { return bench(args[1], "5")? }
+    if command == "bench" && args.len() == 3 { return bench(args[1], args[2])? }
     if command == "help" || command == "--help" || command == "-h" {
         std.sys.Stdio.write_out(USAGE)?
         return 0
     }
-
     usage("")?
+}
+
+priv fn check(paths: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for path in paths {
+        let .Some(text) = read_text(path)? else { return 1 }
+        let found = typst.syntax.diagnostics(typst.syntax.parse(text))
+        errors += found.errors.len()
+        warnings += found.warnings.len()
+        std.sys.Stdio.write_out(typst.syntax.report(path, text, found))?
+    }
+    std.sys.Stdio.write_out("files=${paths.len()} errors=$errors warnings=$warnings\n")?
+    if errors == 0 { 0 } else { 1 }
+}
+
+priv fn dump(mode_name: str, path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(mode) = typst.syntax.Mode.from_name(mode_name) else { return usage("unknown mode `$mode_name`")? }
+    let .Some(text) = read_text(path)? else { return 1 }
+    std.sys.Stdio.write_out(typst.syntax.dump(typst.syntax.parse_as(text, mode)))?
+    0
+}
+
+priv fn corpus(path: str, verbose: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(data) = read_bytes(path)? else { return 1 }
+    let report = typst.syntax.corpus.compare(data, verbose) catch {
+        _ => return failure("$path is not a corpus file of this version")?
+    }
+    std.sys.Stdio.write_out(report.log)?
+    std.sys.Stdio.write_out("${report.summary()}\n")?
+    if report.cases == 0 { return failure("$path holds no cases")? }
+    if report.ok() { 0 } else { 1 }
+}
+
+priv fn classes(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(data) = read_bytes(path)? else { return 1 }
+    let report = typst.syntax.unicode_checks.compare_classes(data) catch {
+        _ => return failure("$path is not a class file")?
+    }
+    std.sys.Stdio.write_out(report.log)?
+    std.sys.Stdio.write_out("code_points=${report.checked} mismatched=${report.mismatched}\n")?
+    if report.mismatched == 0 { 0 } else { 1 }
+}
+
+priv fn graphemes(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(tests) = read_text(path)? else { return 1 }
+    let report = typst.syntax.unicode_checks.compare_breaks(tests) catch {
+        _ => return failure("$path is not a grapheme break test file")?
+    }
+    std.sys.Stdio.write_out(report.log)?
+    std.sys.Stdio.write_out("tests=${report.tests} failed=${report.failed}\n")?
+    if report.failed == 0 { 0 } else { 1 }
+}
+
+priv fn bench(path: str, count: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let reps = std.text.parse_u64(count) catch {
+        std.Malformed { at: _ } | std.Overflow => 0
+    }
+    if reps == 0 { return usage("invalid repetition count `$count`")? }
+    let .Some(data) = read_bytes(path)? else { return 1 }
+    let texts = typst.syntax.corpus.texts(data) catch {
+        _ => return failure("$path is not a corpus file of this version")?
+    }
+    let timing = typst.syntax.corpus.bench(texts, reps)
+    let megabytes = timing.parsed_bytes.to_f64() / 1000000.0
+    let seconds = timing.best_ns.to_f64() / 1000000000.0
+    let line: str = "texts=${timing.texts} bytes=${timing.bytes} parses=${timing.parses} best_ms="
+    std.text.push_f64(mut line, seconds * 1000.0, 1)
+    line.push(" mb_per_s=")
+    std.text.push_f64(mut line, megabytes / seconds, 1)
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+    0
+}
+
+/// Read a text file. If that fails, reports it and returns nothing.
+priv fn read_text(path: str) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { at: _ } => {
+            let _ = failure("$path is not valid UTF-8")?
+            return .None
+        }
+        e => {
+            let _ = failure("cannot read $e")?
+            return .None
+        }
+    }
+    .Some(move text)
+}
+
+/// Read a file. If that fails, reports it and returns nothing.
+priv fn read_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path) catch {
+        e => {
+            let _ = failure("cannot read $e")?
+            return .None
+        }
+    }
+    .Some(move data)
 }
 
 /// Report wrong arguments.

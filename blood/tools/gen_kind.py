@@ -5,13 +5,13 @@ Usage: gen_kind.py <path/to/kind.rs> <out.blood>
 
 Carries over the variants with their doc comments, their order (which is
 their bit in a `KindSet`), their human-readable names and the predicates the
-port uses. `is_block` and `is_stmt` have no caller yet and are left out.
+port uses. `is_grouping`, `is_block` and `is_stmt` have no caller yet and are
+left out.
 """
 import re
 import sys
 
 PREDICATES = {
-    "is_grouping": "Is this a bracket, brace, or parenthesis?",
     "is_terminator": "Does this node terminate a preceding expression?",
     "is_keyword": "Is this node a keyword?",
     "is_trivia": "Whether this kind of node is automatically skipped by the parser in\n/// code and math mode.",

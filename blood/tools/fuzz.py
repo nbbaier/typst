@@ -232,8 +232,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("suite", help="directory of Typst files to take snippets from, e.g. tests/suite")
     parser.add_argument("out_dir", help="directory to write the cases to")
-    parser.add_argument("count", nargs="?", type=int, default=20000, help="number of cases (default: 20000)")
-    parser.add_argument("seed", nargs="?", type=int, default=1, help="seed of the random generator (default: 1)")
+    parser.add_argument("count", type=int, help="number of cases")
+    parser.add_argument("seed", type=int, help="seed of the random generator")
     args = parser.parse_args()
 
     rng = random.Random(args.seed)

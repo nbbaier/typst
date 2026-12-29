@@ -766,14 +766,6 @@ pub fn Kind.name(k: Kind) -> str {
     }
 }
 
-/// Is this a bracket, brace, or parenthesis?
-pub fn Kind.is_grouping(k: Kind) -> bool {
-    match k {
-        Kind.LeftBracket | Kind.LeftBrace | Kind.LeftParen | Kind.RightBracket | Kind.RightBrace | Kind.RightParen => true
-        _ => false
-    }
-}
-
 /// Does this node terminate a preceding expression?
 pub fn Kind.is_terminator(k: Kind) -> bool {
     match k {
