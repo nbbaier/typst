@@ -1,0 +1,6 @@
+Package {
+    name: "typst_syntax"
+    version: "0.1.0"
+    toolchain: "0.0.26"
+    entry: "typst.syntax.cli.main"
+}

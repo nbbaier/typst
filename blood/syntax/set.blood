@@ -1,0 +1,131 @@
+// Port of `crates/typst-syntax/src/set.rs`.
+namespace typst.syntax
+
+/// A set of syntax kinds.
+///
+/// Only kinds with an index below 128 can be members.
+@derive(Copy, Eq)
+pub struct KindSet {
+    lo: u64
+    hi: u64
+}
+
+/// Create a new empty set.
+pub fn KindSet.new() -> KindSet { KindSet { lo: 0, hi: 0 } }
+
+/// Insert a syntax kind into the set.
+pub fn KindSet.add(s: KindSet, kind: Kind) -> KindSet {
+    let i = kind.index()
+    assert i < 128
+    if i < 64 {
+        KindSet { lo: s.lo | (1u64 << i), hi: s.hi }
+    } else {
+        KindSet { lo: s.lo, hi: s.hi | (1u64 << (i - 64)) }
+    }
+}
+
+/// Remove a syntax kind from the set. Does nothing if not present.
+pub fn KindSet.remove(s: KindSet, kind: Kind) -> KindSet {
+    let i = kind.index()
+    assert i < 128
+    if i < 64 {
+        KindSet { lo: s.lo & ~(1u64 << i), hi: s.hi }
+    } else {
+        KindSet { lo: s.lo, hi: s.hi & ~(1u64 << (i - 64)) }
+    }
+}
+
+/// Combine two syntax sets.
+pub fn KindSet.union(s: KindSet, other: KindSet) -> KindSet {
+    KindSet { lo: s.lo | other.lo, hi: s.hi | other.hi }
+}
+
+/// Whether the set contains the given syntax kind.
+pub fn KindSet.contains(s: KindSet, kind: Kind) -> bool {
+    let i = kind.index()
+    if i < 64 {
+        (s.lo & (1u64 << i)) != 0
+    } else if i < 128 {
+        (s.hi & (1u64 << (i - 64))) != 0
+    } else {
+        false
+    }
+}
+
+/// The set of the given kinds (the Rust `syntax_set!` macro).
+pub fn kinds(ks: [Kind]) -> KindSet {
+    let s = KindSet.new()
+    for k in ks { s = s.add(k) }
+    s
+}
+
+/// Syntax kinds that can start a statement.
+pub fn set_stmt() -> KindSet {
+    kinds([Kind.Let, Kind.Set, Kind.Show, Kind.Import, Kind.Include, Kind.Return])
+}
+
+/// Syntax kinds that can start a math expression.
+pub fn set_math_expr() -> KindSet {
+    kinds([
+        Kind.Hash, Kind.MathIdent, Kind.MathFieldAccess, Kind.Comma, Kind.Semicolon,
+        // Parens will be converted to `Math{Opening,Closing}` unless they're parsed
+        // as a function call or are ignored as an operand to frac/root/attach.
+        Kind.LeftParen, Kind.RightParen, Kind.MathOpening, Kind.MathClosing,
+        Kind.MathLetter, Kind.MathSymbol, Kind.MathNumber, Kind.MathShorthand,
+        Kind.Linebreak, Kind.MathAlignPoint, Kind.MathPrimes, Kind.Escape, Kind.Str,
+        Kind.Root,
+        // `Bang` is converted to `MathText` when parsing.
+        Kind.Bang,
+    ])
+}
+
+/// Syntax kinds that can start a code expression.
+///
+/// Underscores can only start an arrow function (`_ => {}`) or an assignment
+/// (`_ = x`).
+pub fn set_code_expr() -> KindSet {
+    set_atomic_code_expr().union(set_unary_op()).add(Kind.Underscore)
+}
+
+/// Syntax kinds that can start an atomic code expression.
+pub fn set_atomic_code_expr() -> KindSet {
+    kinds([
+        Kind.Ident, Kind.LeftBrace, Kind.LeftBracket, Kind.LeftParen, Kind.Dollar,
+        Kind.Let, Kind.Set, Kind.Show, Kind.Context, Kind.If, Kind.While, Kind.For,
+        Kind.Import, Kind.Include, Kind.Break, Kind.Continue, Kind.Return, Kind.None,
+        Kind.Auto, Kind.Int, Kind.Float, Kind.Decimal, Kind.Bool, Kind.Numeric,
+        Kind.Str, Kind.Label, Kind.Raw,
+    ])
+}
+
+/// Syntax kinds that are unary operators.
+pub fn set_unary_op() -> KindSet { kinds([Kind.Plus, Kind.Minus, Kind.Not]) }
+
+/// Syntax kinds that are binary operators.
+pub fn set_binary_op() -> KindSet {
+    kinds([
+        Kind.Plus, Kind.Minus, Kind.Star, Kind.Slash, Kind.And, Kind.Or, Kind.EqEq,
+        Kind.ExclEq, Kind.Lt, Kind.LtEq, Kind.Gt, Kind.GtEq, Kind.Eq, Kind.In,
+        Kind.PlusEq, Kind.HyphEq, Kind.StarEq, Kind.SlashEq,
+    ])
+}
+
+/// Syntax kinds that can start an item in an array or dictionary.
+pub fn set_array_or_dict_item() -> KindSet { set_code_expr().add(Kind.Dots) }
+
+/// Syntax kinds that can start an argument in a function call.
+pub fn set_arg() -> KindSet { set_code_expr().add(Kind.Dots) }
+
+/// Syntax kinds that can start a parameter in a parameter list.
+pub fn set_param() -> KindSet { set_pattern().add(Kind.Dots) }
+
+/// Syntax kinds that can start a destructuring item.
+pub fn set_destructuring_item() -> KindSet { set_pattern().add(Kind.Dots) }
+
+/// Syntax kinds that can start a pattern.
+pub fn set_pattern() -> KindSet {
+    set_pattern_leaf().add(Kind.LeftParen).add(Kind.Underscore)
+}
+
+/// Syntax kinds that can start a pattern leaf.
+pub fn set_pattern_leaf() -> KindSet { set_atomic_code_expr() }

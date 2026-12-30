@@ -1,0 +1,2029 @@
+// Port of `crates/typst-syntax/src/parser.rs`.
+//
+// Differences in shape from the Rust original, none in behavior:
+// - Rust scopes modes with closures (`with_nl_mode`, `enter_modes`) and a
+//   depth guard that decrements on drop. Blood closures are second-class,
+//   so these are explicit enter/exit pairs around the same bodies.
+// - `p[m]` is `p.nodes[m]`, and a marker is a plain index.
+// - The memo stores deep copies of nodes, as nodes are owned, not shared.
+namespace typst.syntax
+
+// Picked by gut feeling.
+const MAX_DEPTH: u64 = 256
+
+/// Parses a text as the top level of the given mode.
+pub fn parse_as(text: str, mode: Mode) -> Node {
+    match mode {
+        .Markup => parse(text)
+        .Code => parse_code(text)
+        .Math => parse_math(text)
+    }
+}
+
+/// Parses a source file as top-level markup.
+pub fn parse(text: str) -> Node {
+    let p = Parser.new(text, Mode.Markup)
+    markup_exprs(mut p, true, kinds([Kind.End]))
+    p.finish_into(Kind.Markup)
+}
+
+/// Parses top-level code.
+pub fn parse_code(text: str) -> Node {
+    let p = Parser.new(text, Mode.Code)
+    code_exprs(mut p, kinds([Kind.End]))
+    p.finish_into(Kind.Code)
+}
+
+/// Parses top-level math.
+pub fn parse_math(text: str) -> Node {
+    let p = Parser.new(text, Mode.Math)
+    let _ = math_exprs(mut p, kinds([Kind.End]))
+    p.finish_into(Kind.Math)
+}
+
+// ---------------------------------------------------------------------------
+// Markup
+// ---------------------------------------------------------------------------
+
+/// Parses markup expressions until a stop condition is met.
+priv fn markup(mut p: Parser, at_start: bool, wrap_trivia: bool, stop_set: KindSet) {
+    let m = if wrap_trivia { p.before_trivia() } else { p.marker() }
+    markup_exprs(mut p, at_start, stop_set)
+    if wrap_trivia { p.flush_trivia() }
+    p.wrap(m, Kind.Markup)
+}
+
+/// Parses a sequence of markup expressions.
+priv fn markup_exprs(mut p: Parser, at_start: bool, stop_set: KindSet) {
+    if !p.check_depth_until(stop_set) { return }
+
+    let start = at_start || p.had_newline()
+    let nesting: u64 = 0
+    // Keep going if we're at a nested right-bracket regardless of the stop set.
+    while !p.at_set(stop_set) || (nesting > 0 && p.at(Kind.RightBracket)) {
+        markup_expr(mut p, start, mut nesting)
+        start = p.had_newline()
+    }
+}
+
+/// Parses a single markup expression. This includes markup elements like text,
+/// headings, strong/emph, lists/enums, etc. This is also the entry point for
+/// parsing math equations and embedded code expressions.
+priv fn markup_expr(mut p: Parser, at_start: bool, mut nesting: u64) {
+    if !p.increase_depth() { return }
+    markup_expr_inner(mut p, at_start, mut nesting)
+    p.depth -= 1
+}
+
+priv fn markup_expr_inner(mut p: Parser, at_start: bool, mut nesting: u64) {
+    match p.token.kind {
+        Kind.LeftBracket => {
+            nesting += 1
+            p.convert_and_eat(Kind.Text)
+        }
+        Kind.RightBracket if nesting > 0 => {
+            nesting -= 1
+            p.convert_and_eat(Kind.Text)
+        }
+        Kind.RightBracket => {
+            p.unexpected()
+            p.hint("try using a backslash escape: \\]")
+        }
+
+        Kind.Shebang => p.eat()
+
+        Kind.Text | Kind.Linebreak | Kind.Escape | Kind.Shorthand | Kind.SmartQuote | Kind.Link | Kind.Label => p.eat()
+
+        // Raw is handled entirely in the Lexer.
+        Kind.Raw => p.eat()
+
+        Kind.Hash => embedded_code_expr(mut p)
+        Kind.Star => strong(mut p)
+        Kind.Underscore => emph(mut p)
+        Kind.HeadingMarker if at_start => heading(mut p)
+        Kind.ListMarker if at_start => list_item(mut p)
+        Kind.EnumMarker if at_start => enum_item(mut p)
+        Kind.TermMarker if at_start => term_item(mut p)
+        Kind.RefMarker => reference(mut p)
+        Kind.Dollar => equation(mut p)
+
+        Kind.HeadingMarker | Kind.ListMarker | Kind.EnumMarker | Kind.TermMarker | Kind.Colon => p.convert_and_eat(Kind.Text)
+
+        _ => p.unexpected()
+    }
+}
+
+/// Parses strong content: `*Strong*`.
+priv fn strong(mut p: Parser) {
+    let previous = p.enter_nl(.StopParBreak)
+    let m = p.marker()
+    p.assert_at(Kind.Star)
+    markup(mut p, false, true, kinds([Kind.Star, Kind.RightBracket, Kind.End]))
+    let had_closing = p.expect_closing_delimiter(m, Kind.Star)
+    p.wrap(m, Kind.Strong)
+    if had_closing && p.nodes[m].len == 2 {
+        p.nodes[m].warn("no text within stars")
+        p.nodes[m].hint("using multiple consecutive stars (e.g. **) has no additional effect")
+    }
+    p.exit_nl(previous, .StopParBreak)
+}
+
+/// Parses emphasized content: `_Emphasized_`.
+priv fn emph(mut p: Parser) {
+    let previous = p.enter_nl(.StopParBreak)
+    let m = p.marker()
+    p.assert_at(Kind.Underscore)
+    markup(mut p, false, true, kinds([Kind.Underscore, Kind.RightBracket, Kind.End]))
+    let had_closing = p.expect_closing_delimiter(m, Kind.Underscore)
+    p.wrap(m, Kind.Emph)
+    if had_closing && p.nodes[m].len == 2 {
+        p.nodes[m].warn("no text within underscores")
+        p.nodes[m].hint("using multiple consecutive underscores (e.g. __) has no additional effect")
+    }
+    p.exit_nl(previous, .StopParBreak)
+}
+
+/// Parses a section heading: `= Introduction`.
+priv fn heading(mut p: Parser) {
+    let previous = p.enter_nl(.Stop)
+    let m = p.marker()
+    p.assert_at(Kind.HeadingMarker)
+    markup(mut p, false, false, kinds([Kind.Label, Kind.RightBracket, Kind.End]))
+    p.wrap(m, Kind.Heading)
+    p.exit_nl(previous, .Stop)
+}
+
+/// Parses an item in a bullet list: `- ...`.
+priv fn list_item(mut p: Parser) {
+    let mode = AtNewline.RequireColumn(p.current_column())
+    let previous = p.enter_nl(mode)
+    let m = p.marker()
+    p.assert_at(Kind.ListMarker)
+    markup(mut p, true, false, kinds([Kind.RightBracket, Kind.End]))
+    p.wrap(m, Kind.ListItem)
+    p.exit_nl(previous, mode)
+}
+
+/// Parses an item in an enumeration (numbered list): `+ ...` or `1. ...`.
+priv fn enum_item(mut p: Parser) {
+    let mode = AtNewline.RequireColumn(p.current_column())
+    let previous = p.enter_nl(mode)
+    let m = p.marker()
+    p.assert_at(Kind.EnumMarker)
+    markup(mut p, true, false, kinds([Kind.RightBracket, Kind.End]))
+    p.wrap(m, Kind.EnumItem)
+    p.exit_nl(previous, mode)
+}
+
+/// Parses an item in a term list: `/ Term: Details`.
+priv fn term_item(mut p: Parser) {
+    let mode = AtNewline.RequireColumn(p.current_column())
+    let previous = p.enter_nl(mode)
+    let m = p.marker()
+
+    let outer = p.enter_nl(.Stop)
+    p.assert_at(Kind.TermMarker)
+    markup(mut p, false, false, kinds([Kind.Colon, Kind.RightBracket, Kind.End]))
+    p.exit_nl(outer, .Stop)
+
+    let _ = p.expect(Kind.Colon)
+    markup(mut p, true, false, kinds([Kind.RightBracket, Kind.End]))
+    p.wrap(m, Kind.TermItem)
+    p.exit_nl(previous, mode)
+}
+
+/// Parses a reference: `@target`, `@target[..]`.
+priv fn reference(mut p: Parser) {
+    let m = p.marker()
+    p.assert_at(Kind.RefMarker)
+    if p.directly_at(Kind.LeftBracket) { content_block(mut p) }
+    p.wrap(m, Kind.Ref)
+}
+
+/// Parses a mathematical equation: `$x$`, `$ x^2 $`.
+priv fn equation(mut p: Parser) {
+    let m = p.marker()
+    let guard = p.enter_modes(Mode.Math, .Continue)
+    p.assert_at(Kind.Dollar)
+    math(mut p, kinds([Kind.Dollar, Kind.End]))
+    let _ = p.expect_closing_delimiter(m, Kind.Dollar)
+    p.exit_modes(guard)
+    p.wrap(m, Kind.Equation)
+}
+
+// ---------------------------------------------------------------------------
+// Math
+// ---------------------------------------------------------------------------
+
+/// Parses the contents of a mathematical equation: `x^2 + 1`.
+priv fn math(mut p: Parser, stop_set: KindSet) {
+    let m = p.marker()
+    let _ = math_exprs(mut p, stop_set)
+    p.wrap(m, Kind.Math)
+}
+
+/// Parses a sequence of math expressions. Returns the number of expressions
+/// parsed (including errors).
+priv fn math_exprs(mut p: Parser, stop_set: KindSet) -> u64 {
+    if !p.check_depth_until(stop_set) { return 1 }
+
+    let math_expr_set = set_math_expr()
+    let count: u64 = 0
+    while !p.at_set(stop_set) {
+        if p.at_set(math_expr_set) {
+            math_expr_prec(mut p, 0, KindSet.new())
+        } else {
+            p.unexpected()
+        }
+        count += 1
+    }
+    count
+}
+
+// These are declared here so they're easier to compare with `math_op`.
+const MATH_FUNC_PREC: u64 = 2
+const MATH_ROOT_PREC: u64 = 2
+
+/// Parses a math expression with at least the given precedence, possibly
+/// chaining with another operator by returning early.
+priv fn math_expr_prec(mut p: Parser, min_prec: u64, stop_set: KindSet) {
+    if !p.increase_depth() { return }
+    math_expr_prec_inner(mut p, min_prec, stop_set)
+    p.depth -= 1
+}
+
+priv fn math_expr_prec_inner(mut p: Parser, min_prec: u64, stop_set: KindSet) {
+    let m = p.marker()
+    // Whether this expression can group with a following open delimiter as an
+    // implicit function call.
+    let continuable = false
+    match p.token.kind {
+        Kind.Hash => embedded_code_expr(mut p)
+
+        // The lexer manages creating full MathFieldAccess nodes if needed.
+        Kind.MathIdent | Kind.MathFieldAccess => {
+            continuable = true
+            p.eat()
+            // Parse a function call for an identifier or field access.
+            if MATH_FUNC_PREC >= min_prec && p.directly_at(Kind.LeftParen) {
+                math_args(mut p)
+                p.wrap(m, Kind.MathCall)
+                continuable = false
+            }
+        }
+
+        // Parse delimiters as an atomic unit.
+        Kind.MathOpening | Kind.LeftParen => math_delimited(mut p)
+
+        // An unmatched closing delimiter.
+        Kind.MathClosing | Kind.RightParen => p.convert_and_eat(Kind.MathClosing)
+
+        Kind.Bang | Kind.Comma | Kind.Semicolon => p.convert_and_eat(Kind.MathSymbol)
+
+        Kind.Linebreak | Kind.MathAlignPoint | Kind.MathSymbol | Kind.MathNumber | Kind.MathShorthand => p.eat()
+
+        Kind.MathLetter | Kind.MathPrimes | Kind.Escape | Kind.Str => {
+            continuable = true
+            p.eat()
+        }
+
+        // The only prefix operator in math.
+        Kind.Root => {
+            p.eat()
+            let m2 = p.marker()
+            math_expr_prec(mut p, MATH_ROOT_PREC, KindSet.new())
+            math_unparen(mut p, m2)
+            p.wrap(m, Kind.MathRoot)
+        }
+
+        _ => p.expected("expression")
+    }
+
+    // Maybe recognize an implicit function call: a 'continuable' token followed
+    // by delimiters will group as one with the precedence of a normal function.
+    // E.g. `a(b)/c` parses as `(a(b))/c` when `a` is continuable.
+    if continuable && MATH_FUNC_PREC >= min_prec && !p.had_trivia() && (p.at(Kind.MathOpening) || p.at(Kind.LeftParen)) {
+        math_delimited(mut p)
+        p.wrap(m, Kind.Math)
+    }
+
+    // Parse infix and postfix operators. The general form of a parsed op looks
+    // like: `MathAttach[ MathLetter("x"), Hat("^"), MathNumber("2") ]`.
+    while !p.at_set(stop_set) {
+        let op_kind = p.token.kind
+        let op = math_op(op_kind, p.had_trivia())
+        if !op.found || op.prec < min_prec { break }
+
+        // Prepare a chaining set for the attachment operators.
+        let chain_set = if op.wrapper == Kind.MathAttach {
+            // Hat can chain with Underscore, Underscore can chain with Hat, and
+            // Prime can chain with either (but prime can't interrupt a chain,
+            // see below).
+            kinds([Kind.Hat, Kind.Underscore]).remove(op_kind)
+        } else {
+            KindSet.new()
+        }
+
+        // Eat the operator itself.
+        if op_kind == Kind.Bang {
+            p.convert_and_eat(Kind.MathSymbol)
+        } else {
+            p.eat()
+        }
+
+        // Slash is the only operator that removes parens from its left operand.
+        if op.wrapper == Kind.MathFrac { math_unparen(mut p, m) }
+
+        // Parse the operator's right operand.
+        if op.infix {
+            let prec = if op.right { op.prec } else { op.prec + 1 }
+            let m_rhs = p.marker()
+            math_expr_prec(mut p, prec, chain_set)
+            math_unparen(mut p, m_rhs)
+        }
+
+        // Avoid interrupting a chain when initially parsing a prime.
+        // For `a^b'_c^d` the grouping is `(a^(b')_c)^d` and not `a^(b'_c^d)`.
+        if !(op_kind == Kind.MathPrimes && p.at_set(stop_set)) {
+            // Parse chained attachment operators as a single attachment.
+            while p.at_set(chain_set) {
+                chain_set = chain_set.remove(p.token.kind)
+                p.eat()
+                let m_chain_rhs = p.marker()
+                math_expr_prec(mut p, op.prec, chain_set)
+                math_unparen(mut p, m_chain_rhs)
+            }
+        }
+
+        // Finish the operator by wrapping from its left operand.
+        p.wrap(m, op.wrapper)
+    }
+}
+
+/// An infix or postfix math operator.
+@derive(Copy)
+priv struct MathOp {
+    found: bool
+    wrapper: Kind
+    /// Whether the operator takes a right operand.
+    infix: bool
+    /// Whether an infix operator is right-associative.
+    right: bool
+    prec: u64
+}
+
+/// Precedence and wrapper kinds for infix and postfix math operators.
+priv fn math_op(kind: Kind, had_trivia: bool) -> MathOp {
+    match kind {
+        Kind.Slash => MathOp { found: true, wrapper: Kind.MathFrac, infix: true, right: false, prec: 1 }
+        Kind.Underscore => MathOp { found: true, wrapper: Kind.MathAttach, infix: true, right: true, prec: 2 }
+        Kind.Hat => MathOp { found: true, wrapper: Kind.MathAttach, infix: true, right: true, prec: 2 }
+        Kind.MathPrimes if !had_trivia => MathOp { found: true, wrapper: Kind.MathAttach, infix: false, right: false, prec: 2 }
+        Kind.Bang if !had_trivia => MathOp { found: true, wrapper: Kind.Math, infix: false, right: false, prec: 3 }
+        _ => MathOp { found: false, wrapper: Kind.Math, infix: false, right: false, prec: 0 }
+    }
+}
+
+/// Parse matched delimiters in math: `[x + y]`.
+///
+/// `{Left,Right}Paren` need to be converted to `Math{Opening,Closing}` since we
+/// parens are separated out to aid function call parsing. Note that they may be
+/// converted _back_ to `{Left,Right}Paren` by a later `math_unparen` call.
+priv fn math_delimited(mut p: Parser) {
+    let m = p.marker()
+    // Converts `LeftParen`.
+    p.convert_and_eat(Kind.MathOpening)
+    let m_body = p.marker()
+    let _ = math_exprs(mut p, kinds([Kind.Dollar, Kind.End, Kind.MathClosing, Kind.RightParen]))
+    if p.at(Kind.MathClosing) || p.at(Kind.RightParen) {
+        p.wrap(m_body, Kind.Math)
+        // Converts `RightParen`.
+        p.convert_and_eat(Kind.MathClosing)
+        p.wrap(m, Kind.MathDelimited)
+    } else {
+        // If we had no closing delimiter, just produce a math sequence.
+        p.wrap(m, Kind.Math)
+    }
+}
+
+/// Remove one set of parentheses (if any) from a previously parsed expression
+/// by converting to non-expression kinds.
+priv fn math_unparen(mut p: Parser, m: u64) {
+    if p.nodes[m].kind != Kind.MathDelimited { return }
+    let count = p.nodes[m].children.len()
+    if count < 2 { return }
+    if p.nodes[m].children[0].text == "(" && p.nodes[m].children[count - 1].text == ")" {
+        // `LeftParen` and `RightParen` kinds are skipped in the AST.
+        p.nodes[m].children[0].convert_to_kind(Kind.LeftParen)
+        p.nodes[m].children[count - 1].convert_to_kind(Kind.RightParen)
+        p.nodes[m].convert_to_kind(Kind.Math)
+    }
+}
+
+/// Parse an argument list in math: `(a, b; c, d; size: #50%)`.
+priv fn math_args(mut p: Parser) {
+    let m = p.marker()
+    p.assert_at(Kind.LeftParen)
+
+    let seen: Set<str> = []
+    while !(p.at(Kind.End) || p.at(Kind.Dollar) || p.at(Kind.RightParen)) {
+        math_arg(mut p, mut seen)
+        match p.token.kind {
+            Kind.End | Kind.Dollar | Kind.RightParen => {}
+            Kind.Semicolon | Kind.Comma => p.eat()
+            _ => p.expected("comma or semicolon")
+        }
+    }
+
+    let _ = p.expect_closing_delimiter(m, Kind.RightParen)
+    p.wrap(m, Kind.MathArgs)
+}
+
+/// Parses a single argument in a math argument list.
+priv fn math_arg(mut p: Parser, mut seen: Set<str>) {
+    let m = p.marker()
+    let start = p.token.start
+
+    let spread = false
+    let named = false
+
+    let spread_node = p.lexer.maybe_math_spread_arg(start)
+    if spread_node is .Some(node) {
+        // Parses a spread argument: `..args`.
+        spread = true
+        p.token.node = node.clone()
+        p.eat()
+    } else {
+        let named_node = p.lexer.maybe_math_named_arg(start)
+        if named_node is .Some(node) {
+            // Parses a named argument: `thickness: #12pt`.
+            named = true
+            p.token.node = node.clone()
+            let text = p.current_text()
+            p.eat()
+            p.convert_and_eat(Kind.Colon)
+            if !seen.insert(text.clone()) {
+                p.nodes[m].convert_to_error("duplicate argument: $text")
+            }
+        }
+    }
+
+    // Parses the argument itself.
+    let m_arg = p.marker()
+    let count = math_exprs(mut p, kinds([Kind.End, Kind.Dollar, Kind.Comma, Kind.Semicolon, Kind.RightParen]))
+
+    if count == 0 {
+        // This can't happen due to checks in `Lexer.maybe_math_spread_arg`.
+        assert !spread
+
+        // Named arguments require a value.
+        if named { p.expected("expression") }
+    }
+
+    // Wrap math function arguments to join adjacent math content or create an
+    // empty 'Math' node for when we have 0 args. We don't wrap when
+    // `count == 1`, since wrapping would change the type of the expression
+    // from potentially non-content to content. E.g. `$ func(#12pt) $` would
+    // change the type of `#12pt` from size to content if wrapped.
+    if count != 1 { p.wrap(m_arg, Kind.Math) }
+
+    if spread {
+        p.wrap(m, Kind.Spread)
+    } else if named {
+        p.wrap(m, Kind.Named)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Code
+// ---------------------------------------------------------------------------
+
+/// Parses the contents of a code block.
+priv fn code(mut p: Parser, stop_set: KindSet) {
+    let m = p.marker()
+    code_exprs(mut p, stop_set)
+    p.wrap(m, Kind.Code)
+}
+
+/// Parses a sequence of code expressions.
+priv fn code_exprs(mut p: Parser, stop_set: KindSet) {
+    if !p.check_depth_until(stop_set) { return }
+
+    let code_expr_set = set_code_expr()
+    while !p.at_set(stop_set) {
+        let previous = p.enter_nl(.ContextualContinue)
+        code_exprs_item(mut p, stop_set, code_expr_set)
+        p.exit_nl(previous, .ContextualContinue)
+    }
+}
+
+priv fn code_exprs_item(mut p: Parser, stop_set: KindSet, code_expr_set: KindSet) {
+    if !p.at_set(code_expr_set) {
+        p.unexpected()
+        return
+    }
+    code_expr(mut p)
+    if !p.at_set(stop_set) && !p.eat_if(Kind.Semicolon) {
+        p.expected("semicolon or line break")
+        if p.at(Kind.Label) {
+            p.hint("labels can only be applied in markup mode")
+            p.hint("try wrapping your code in a markup block (`[ ]`)")
+        }
+    }
+}
+
+/// Parses an atomic code expression embedded in markup or math.
+priv fn embedded_code_expr(mut p: Parser) {
+    let guard = p.enter_modes(Mode.Code, .Stop)
+    embedded_code_expr_inner(mut p)
+    p.exit_modes(guard)
+}
+
+priv fn embedded_code_expr_inner(mut p: Parser) {
+    p.assert_at(Kind.Hash)
+    if p.had_trivia() || p.end() {
+        p.expected("expression")
+        return
+    }
+
+    let stmt = p.at_set(set_stmt())
+    code_expr_prec(mut p, true, 0)
+
+    // Note: 2d math arguments rely on the `directly_at` check.
+    let semi = (stmt || p.directly_at(Kind.Semicolon)) && p.eat_if(Kind.Semicolon)
+
+    if stmt && !semi && !p.end() && !p.at(Kind.RightBracket) {
+        p.expected("semicolon or line break")
+    }
+}
+
+/// Parses a single code expression.
+priv fn code_expr(mut p: Parser) {
+    code_expr_prec(mut p, false, 0)
+}
+
+/// Parses a code expression with at least the given precedence.
+priv fn code_expr_prec(mut p: Parser, atomic: bool, min_prec: u64) {
+    if !p.increase_depth() { return }
+    code_expr_prec_inner(mut p, atomic, min_prec)
+    p.depth -= 1
+}
+
+priv fn code_expr_prec_inner(mut p: Parser, atomic: bool, min_prec: u64) {
+    let m = p.marker()
+    if p.at(Kind.Plus) || p.at(Kind.Minus) || p.at(Kind.Not) {
+        if !atomic {
+            // The precedence of the unary operator.
+            let prec: u64 = if p.at(Kind.Not) { 4 } else { 7 }
+            p.eat()
+            code_expr_prec(mut p, atomic, prec)
+            p.wrap(m, Kind.Unary)
+        } else {
+            p.unexpected()
+            p.hint("to use a unary operator here, wrap the entire expression in parentheses")
+        }
+    } else {
+        code_primary(mut p, atomic)
+    }
+
+    while true {
+        if p.directly_at(Kind.LeftParen) || p.directly_at(Kind.LeftBracket) {
+            args(mut p)
+            p.wrap(m, Kind.FuncCall)
+            continue
+        }
+
+        let at_field_or_method = p.directly_at(Kind.Dot) && p.lexer.peek_kind() == Kind.Ident
+
+        if atomic && !at_field_or_method { break }
+
+        if p.eat_if(Kind.Dot) {
+            let _ = p.expect(Kind.Ident)
+            p.wrap(m, Kind.FieldAccess)
+            continue
+        }
+
+        let op = BinOp { found: false, prec: 0, right: false }
+        if p.at_set(set_binary_op()) {
+            op = bin_op(p.token.kind)
+        } else if min_prec <= NOT_IN_PREC && p.eat_if(Kind.Not) {
+            if p.at(Kind.In) {
+                op = BinOp { found: true, prec: NOT_IN_PREC, right: false }
+            } else {
+                p.expected("keyword `in`")
+                break
+            }
+        }
+
+        if op.found {
+            if op.prec < min_prec { break }
+
+            let prec = if op.right { op.prec } else { op.prec + 1 }
+
+            p.eat()
+            code_expr_prec(mut p, false, prec)
+            p.wrap(m, Kind.Binary)
+            continue
+        }
+
+        break
+    }
+}
+
+/// The precedence and associativity of a binary operator (`ast::BinOp`).
+@derive(Copy)
+priv struct BinOp {
+    found: bool
+    prec: u64
+    /// Whether the operator is right-associative.
+    right: bool
+}
+
+const NOT_IN_PREC: u64 = 4
+
+priv fn bin_op(kind: Kind) -> BinOp {
+    match kind {
+        Kind.Star | Kind.Slash => BinOp { found: true, prec: 6, right: false }
+        Kind.Plus | Kind.Minus => BinOp { found: true, prec: 5, right: false }
+        Kind.EqEq | Kind.ExclEq | Kind.Lt | Kind.LtEq | Kind.Gt | Kind.GtEq | Kind.In => BinOp { found: true, prec: 4, right: false }
+        Kind.And => BinOp { found: true, prec: 3, right: false }
+        Kind.Or => BinOp { found: true, prec: 2, right: false }
+        Kind.Eq | Kind.PlusEq | Kind.HyphEq | Kind.StarEq | Kind.SlashEq => BinOp { found: true, prec: 1, right: true }
+        _ => BinOp { found: false, prec: 0, right: false }
+    }
+}
+
+/// Parses a primary in a code expression. These are the atoms that unary and
+/// binary operations, functions calls, and field accesses start with / are
+/// composed of.
+priv fn code_primary(mut p: Parser, atomic: bool) {
+    let m = p.marker()
+    match p.token.kind {
+        Kind.Ident => {
+            p.eat()
+            if !atomic && p.at(Kind.Arrow) {
+                p.wrap(m, Kind.Params)
+                p.assert_at(Kind.Arrow)
+                code_expr(mut p)
+                p.wrap(m, Kind.Closure)
+            }
+        }
+        Kind.Underscore if !atomic => {
+            p.eat()
+            if p.at(Kind.Arrow) {
+                p.wrap(m, Kind.Params)
+                p.eat()
+                code_expr(mut p)
+                p.wrap(m, Kind.Closure)
+            } else if p.eat_if(Kind.Eq) {
+                code_expr(mut p)
+                p.wrap(m, Kind.DestructAssignment)
+            } else {
+                p.nodes[m].expected("expression")
+            }
+        }
+
+        Kind.LeftBrace => code_block(mut p)
+        Kind.LeftBracket => content_block(mut p)
+        Kind.LeftParen => expr_with_paren(mut p, atomic)
+        Kind.Dollar => equation(mut p)
+        Kind.Let => let_binding(mut p)
+        Kind.Set => set_rule(mut p)
+        Kind.Show => show_rule(mut p)
+        Kind.Context => contextual(mut p, atomic)
+        Kind.If => conditional(mut p)
+        Kind.While => while_loop(mut p)
+        Kind.For => for_loop(mut p)
+        Kind.Import => module_import(mut p)
+        Kind.Include => module_include(mut p)
+        Kind.Break => break_stmt(mut p)
+        Kind.Continue => continue_stmt(mut p)
+        Kind.Return => return_stmt(mut p)
+
+        // Raw is handled entirely in the Lexer.
+        Kind.Raw => p.eat()
+
+        Kind.None | Kind.Auto | Kind.Int | Kind.Float | Kind.Decimal | Kind.Bool | Kind.Numeric | Kind.Str | Kind.Label => p.eat()
+
+        // Consume erroneous tokens for things like `#12p`, `#]`, or `#"abc\"`.
+        _ if atomic => p.unexpected()
+
+        _ => p.expected("expression")
+    }
+}
+
+/// Parses a content or code block.
+priv fn block(mut p: Parser) {
+    match p.token.kind {
+        Kind.LeftBracket => content_block(mut p)
+        Kind.LeftBrace => code_block(mut p)
+        _ => p.expected("block")
+    }
+}
+
+/// Parses a code block: `{ let x = 1; x + 2 }`.
+priv fn code_block(mut p: Parser) {
+    let m = p.marker()
+    let guard = p.enter_modes(Mode.Code, .Continue)
+    p.assert_at(Kind.LeftBrace)
+    code(mut p, kinds([Kind.RightBrace, Kind.RightBracket, Kind.RightParen, Kind.End]))
+    let _ = p.expect_closing_delimiter(m, Kind.RightBrace)
+    p.exit_modes(guard)
+    p.wrap(m, Kind.CodeBlock)
+}
+
+/// Parses a content block: `[*Hi* there!]`.
+priv fn content_block(mut p: Parser) {
+    let m = p.marker()
+    let guard = p.enter_modes(Mode.Markup, .Continue)
+    p.assert_at(Kind.LeftBracket)
+    markup(mut p, true, true, kinds([Kind.RightBracket, Kind.End]))
+    let _ = p.expect_closing_delimiter(m, Kind.RightBracket)
+    p.exit_modes(guard)
+    p.wrap(m, Kind.ContentBlock)
+}
+
+/// Parses a let binding: `let x = 1`.
+priv fn let_binding(mut p: Parser) {
+    let m = p.marker()
+    p.assert_at(Kind.Let)
+
+    let m2 = p.marker()
+    let closure = false
+    let other = false
+
+    if p.eat_if(Kind.Ident) {
+        if p.directly_at(Kind.LeftParen) {
+            params(mut p)
+            closure = true
+        }
+    } else {
+        let seen: Set<str> = []
+        pattern(mut p, false, mut seen, "")
+        other = true
+    }
+
+    let has_init = if closure || other { p.expect(Kind.Eq) } else { p.eat_if(Kind.Eq) }
+    if has_init { code_expr(mut p) }
+
+    if closure { p.wrap(m2, Kind.Closure) }
+
+    p.wrap(m, Kind.LetBinding)
+}
+
+/// Parses a set rule: `set text(...)`.
+priv fn set_rule(mut p: Parser) {
+    let m = p.marker()
+    p.assert_at(Kind.Set)
+
+    let m2 = p.marker()
+    let _ = p.expect(Kind.Ident)
+    while p.eat_if(Kind.Dot) {
+        let _ = p.expect(Kind.Ident)
+        p.wrap(m2, Kind.FieldAccess)
+    }
+
+    args(mut p)
+    if p.eat_if(Kind.If) { code_expr(mut p) }
+    p.wrap(m, Kind.SetRule)
+}
+
+/// Parses a show rule: `show heading: it => emph(it.body)`.
+priv fn show_rule(mut p: Parser) {
+    let m = p.marker()
+    p.assert_at(Kind.Show)
+    let m2 = p.before_trivia()
+
+    if !p.at(Kind.Colon) { code_expr(mut p) }
+
+    if p.eat_if(Kind.Colon) {
+        code_expr(mut p)
+    } else {
+        p.expected_at(m2, "colon")
+    }
+
+    p.wrap(m, Kind.ShowRule)
+}
+
+/// Parses a contextual expression: `context text.lang`.
+priv fn contextual(mut p: Parser, atomic: bool) {
+    let m = p.marker()
+    p.assert_at(Kind.Context)
+    code_expr_prec(mut p, atomic, 0)
+    p.wrap(m, Kind.Contextual)
+}
+
+/// Parses an if-else conditional: `if x { y } else { z }`.
+priv fn conditional(mut p: Parser) {
+    let m = p.marker()
+    p.assert_at(Kind.If)
+    code_expr(mut p)
+    block(mut p)
+    if p.eat_if(Kind.Else) {
+        if p.at(Kind.If) {
+            conditional(mut p)
+        } else {
+            block(mut p)
+        }
+    }
+    p.wrap(m, Kind.Conditional)
+}
+
+/// Parses a while loop: `while x { y }`.
+priv fn while_loop(mut p: Parser) {
+    let m = p.marker()
+    p.assert_at(Kind.While)
+    code_expr(mut p)
+    block(mut p)
+    p.wrap(m, Kind.WhileLoop)
+}
+
+/// Parses a for loop: `for x in y { z }`.
+priv fn for_loop(mut p: Parser) {
+    let m = p.marker()
+    p.assert_at(Kind.For)
+
+    let seen: Set<str> = []
+    pattern(mut p, false, mut seen, "")
+
+    if p.at(Kind.Comma) {
+        let at = p.nodes.len()
+        p.eat()
+        p.nodes[at].unexpected()
+        p.nodes[at].hint("destructuring patterns must be wrapped in parentheses")
+        if p.at_set(set_pattern()) {
+            pattern(mut p, false, mut seen, "")
+        }
+    }
+
+    let _ = p.expect(Kind.In)
+    code_expr(mut p)
+    block(mut p)
+    p.wrap(m, Kind.ForLoop)
+}
+
+/// Parses a module import: `import "utils.typ": a, b, c`.
+priv fn module_import(mut p: Parser) {
+    let m = p.marker()
+    p.assert_at(Kind.Import)
+    code_expr(mut p)
+    if p.eat_if(Kind.As) {
+        // Allow renaming a full module import.
+        // If items are included, both the full module and the items are
+        // imported at the same time.
+        let _ = p.expect(Kind.Ident)
+    }
+
+    if p.eat_if(Kind.Colon) {
+        if p.at(Kind.LeftParen) {
+            let previous = p.enter_nl(.Continue)
+            let m2 = p.marker()
+            p.assert_at(Kind.LeftParen)
+
+            import_items(mut p)
+
+            let _ = p.expect_closing_delimiter(m2, Kind.RightParen)
+            p.exit_nl(previous, .Continue)
+        } else if !p.eat_if(Kind.Star) {
+            import_items(mut p)
+        }
+    }
+
+    p.wrap(m, Kind.ModuleImport)
+}
+
+/// Parses items to import from a module: `a, b, c`.
+priv fn import_items(mut p: Parser) {
+    let m = p.marker()
+    while !p.token.kind.is_terminator() {
+        let item_marker = p.marker()
+        if !p.eat_if(Kind.Ident) { p.unexpected() }
+
+        // Nested import path: `a.b.c`
+        while p.eat_if(Kind.Dot) {
+            let _ = p.expect(Kind.Ident)
+        }
+
+        p.wrap(item_marker, Kind.ImportItemPath)
+
+        // Rename imported item.
+        if p.eat_if(Kind.As) {
+            let _ = p.expect(Kind.Ident)
+            p.wrap(item_marker, Kind.RenamedImportItem)
+        }
+
+        if !p.token.kind.is_terminator() {
+            let _ = expect_comma(mut p)
+        }
+    }
+
+    p.wrap(m, Kind.ImportItems)
+}
+
+/// Parses a module include: `include "chapter1.typ"`.
+priv fn module_include(mut p: Parser) {
+    let m = p.marker()
+    p.assert_at(Kind.Include)
+    code_expr(mut p)
+    p.wrap(m, Kind.ModuleInclude)
+}
+
+/// Parses a break from a loop: `break`.
+priv fn break_stmt(mut p: Parser) {
+    let m = p.marker()
+    p.assert_at(Kind.Break)
+    p.wrap(m, Kind.LoopBreak)
+}
+
+/// Parses a continue in a loop: `continue`.
+priv fn continue_stmt(mut p: Parser) {
+    let m = p.marker()
+    p.assert_at(Kind.Continue)
+    p.wrap(m, Kind.LoopContinue)
+}
+
+/// Parses a return from a function: `return`, `return x + 1`.
+priv fn return_stmt(mut p: Parser) {
+    let m = p.marker()
+    p.assert_at(Kind.Return)
+    if p.at_set(set_code_expr()) { code_expr(mut p) }
+    p.wrap(m, Kind.FuncReturn)
+}
+
+/// An expression that starts with a parenthesis.
+priv fn expr_with_paren(mut p: Parser, atomic: bool) {
+    if atomic {
+        // Atomic expressions aren't modified by operators that follow them, so
+        // our first guess of array/dict will be correct.
+        let _ = parenthesized_or_array_or_dict(mut p)
+        return
+    }
+
+    // If we've seen this position before and have a memoized result, restore it
+    // and return. Otherwise, get a key to this position and a checkpoint to
+    // restart from in case we make a wrong prediction.
+    let memo_key = p.token.start
+    if p.restore_memo(memo_key) { return }
+    let checkpoint = p.checkpoint()
+    // The node length from when we restored.
+    let prev_len = checkpoint.node_len
+
+    // When we reach a '(', we can't be sure what it is. First, we attempt to
+    // parse as a simple parenthesized expression, array, or dictionary as
+    // these are the most likely things. We can handle all of those in a single
+    // pass.
+    let kind = parenthesized_or_array_or_dict(mut p)
+
+    // If, however, '=>' or '=' follows, we must backtrack and reparse as either
+    // a parameter list or a destructuring. To be able to do that, we created a
+    // parser checkpoint before our speculative parse, which we can restore.
+    //
+    // However, naive backtracking has a fatal flaw: It can lead to exponential
+    // parsing time if we are constantly getting things wrong in a nested
+    // scenario. The particular failure case for parameter parsing is the
+    // following: `(x: (x: (x) => y) => y) => y`
+    //
+    // Such a structure will reparse over and over again recursively, leading to
+    // a running time of O(2^n) for nesting depth n. To prevent this, we perform
+    // a simple trick: When we have done the mistake of picking the wrong path
+    // once and have subsequently parsed correctly, we save the result of that
+    // correct parsing in the `p.memo` map. When we reach the same position
+    // again, we can then just restore this result. In this way, no
+    // parenthesized expression is parsed more than twice, leading to a worst
+    // case running time of O(2n).
+    if p.at(Kind.Arrow) {
+        p.restore(checkpoint)
+        let m = p.marker()
+        params(mut p)
+        if !p.expect(Kind.Arrow) { return }
+        code_expr(mut p)
+        p.wrap(m, Kind.Closure)
+    } else if p.at(Kind.Eq) && kind != Kind.Parenthesized {
+        p.restore(checkpoint)
+        let m = p.marker()
+        let seen: Set<str> = []
+        destructuring_or_parenthesized(mut p, true, mut seen)
+        if !p.expect(Kind.Eq) { return }
+        code_expr(mut p)
+        p.wrap(m, Kind.DestructAssignment)
+    } else {
+        return
+    }
+
+    // Memoize result if we backtracked.
+    p.memoize_parsed_nodes(memo_key, prev_len)
+}
+
+/// State for array/dictionary parsing.
+priv struct GroupState {
+    count: u64
+    /// Whether this is just a single expression in parens: `(a)`. Single
+    /// element arrays require an explicit comma: `(a,)`, unless we're
+    /// spreading: `(..a)`.
+    maybe_just_parens: bool
+    /// Whether we've figured out the kind to wrap as yet, and that kind.
+    has_kind: bool
+    kind: Kind
+    /// Store named arguments so we can give an error if they're repeated.
+    seen: Set<str>
+}
+
+/// Parses either
+/// - a parenthesized expression: `(1 + 2)`, or
+/// - an array: `(1, "hi", 12cm)`, or
+/// - a dictionary: `(thickness: 3pt, dash: "solid")`.
+priv fn parenthesized_or_array_or_dict(mut p: Parser) -> Kind {
+    let state = GroupState { count: 0, maybe_just_parens: true, has_kind: false, kind: Kind.Array, seen: [] }
+
+    // An edge case with parens is whether we can interpret a leading spread
+    // expression as a dictionary, e.g. if we want `(..dict1, ..dict2)` to join
+    // the two dicts.
+    //
+    // The issue is that we decide on the type of the parenthesized expression
+    // here in the parser by the kind we wrap with, instead of in eval based on
+    // the type of the spread item.
+    //
+    // The current fix is that we allow a leading colon to force the
+    // parenthesized value into a dict:
+    // - `(..arr1, ..arr2)` is wrapped as an `Array`.
+    // - `(: ..dict1, ..dict2)` is wrapped as a `Dict`.
+    //
+    // This does allow some unexpected expressions, such as `(: key: val)`, but
+    // it's currently intentional.
+    let m = p.marker()
+    let item_set = set_array_or_dict_item()
+    let previous = p.enter_nl(.Continue)
+    p.assert_at(Kind.LeftParen)
+    if p.eat_if(Kind.Colon) {
+        state.has_kind = true
+        state.kind = Kind.Dict
+    }
+
+    while !p.token.kind.is_terminator() {
+        if !p.at_set(item_set) {
+            p.unexpected()
+            continue
+        }
+
+        array_or_dict_item(mut p, mut state)
+        state.count += 1
+
+        if !p.token.kind.is_terminator() && expect_comma(mut p) {
+            state.maybe_just_parens = false
+        }
+    }
+
+    let _ = p.expect_closing_delimiter(m, Kind.RightParen)
+    p.exit_nl(previous, .Continue)
+
+    let kind = if state.maybe_just_parens && state.count == 1 {
+        Kind.Parenthesized
+    } else if state.has_kind {
+        state.kind
+    } else {
+        Kind.Array
+    }
+
+    p.wrap(m, kind)
+    kind
+}
+
+/// Parses a single item in an array or dictionary.
+priv fn array_or_dict_item(mut p: Parser, mut state: GroupState) {
+    let m = p.marker()
+
+    if p.eat_if(Kind.Dots) {
+        // Parses a spread item: `..item`.
+        code_expr(mut p)
+        p.wrap(m, Kind.Spread)
+        state.maybe_just_parens = false
+        return
+    }
+
+    code_expr(mut p)
+
+    if p.eat_if(Kind.Colon) {
+        // Parses a named/keyed pair: `name: item` or `"key": item`.
+        code_expr(mut p)
+
+        let key_kind = p.nodes[m].kind
+        let pair_kind = if key_kind == Kind.Ident { Kind.Named } else { Kind.Keyed }
+
+        let has_key = false
+        let key: str = ""
+        if key_kind == Kind.Ident {
+            has_key = true
+            key = p.nodes[m].text.clone()
+        } else if key_kind == Kind.Str {
+            has_key = true
+            key = str_value(p.nodes[m].text)
+        }
+        if has_key && !state.seen.insert(key.clone()) {
+            p.nodes[m].convert_to_error("duplicate key: $key")
+        }
+
+        p.wrap(m, pair_kind)
+        state.maybe_just_parens = false
+
+        if state.has_kind && state.kind == Kind.Array {
+            p.nodes[m].expected("expression")
+        } else {
+            state.has_kind = true
+            state.kind = Kind.Dict
+        }
+    } else {
+        // Parses a positional item.
+        if state.has_kind && state.kind == Kind.Dict {
+            p.nodes[m].expected("named or keyed pair")
+        } else {
+            state.has_kind = true
+            state.kind = Kind.Array
+        }
+    }
+}
+
+/// The value of a string literal with resolved escape sequences
+/// (`ast::Str::get`). The text includes the quotes.
+priv fn str_value(text: str) -> str {
+    let end = text.len() - 1
+    let out: str = ""
+    let at: u64 = 1
+    while at < end {
+        let d = char_at(text, at)
+        at += d.len
+        if d.c != '\\' {
+            std.text.push_scalar(mut out, d.c)
+            continue
+        }
+
+        let start = at - 1
+        if at >= end {
+            out.push(text[start..at])
+            continue
+        }
+        let e = char_at(text, at)
+        at += e.len
+        if e.c == '\\' {
+            out.push("\\")
+        } else if e.c == '"' {
+            out.push("\"")
+        } else if e.c == 'n' {
+            out.push("\n")
+        } else if e.c == 'r' {
+            out.push("\r")
+        } else if e.c == 't' {
+            out.push("\t")
+        } else if e.c == 'u' && at < end && text.byte(at) == '{' {
+            at += 1
+            let hex_start = at
+            while at < end && is_ascii_hexdigit(text.byte(at).to_u32()) { at += 1 }
+            let hex_end = at
+            if at < end && text.byte(at) == '}' { at += 1 }
+            if codepoint_from_hex(text, hex_start, hex_end) is .Some(c) {
+                std.text.push_scalar(mut out, c)
+            } else {
+                out.push(text[start..at])
+            }
+        } else {
+            out.push(text[start..at])
+        }
+    }
+    out
+}
+
+/// Parses a function call's argument list: `(12pt, y)`.
+priv fn args(mut p: Parser) {
+    if !p.directly_at(Kind.LeftParen) && !p.directly_at(Kind.LeftBracket) {
+        p.expected("argument list")
+        if p.at(Kind.LeftParen) || p.at(Kind.LeftBracket) {
+            p.hint("there may not be any spaces before the argument list")
+        }
+    }
+
+    let m = p.marker()
+    if p.at(Kind.LeftParen) {
+        let m2 = p.marker()
+        let arg_set = set_arg()
+        let previous = p.enter_nl(.Continue)
+        p.assert_at(Kind.LeftParen)
+
+        let seen: Set<str> = []
+        while !p.token.kind.is_terminator() {
+            if !p.at_set(arg_set) {
+                p.unexpected()
+                continue
+            }
+
+            arg(mut p, mut seen)
+
+            if !p.token.kind.is_terminator() {
+                let _ = expect_comma(mut p)
+            }
+        }
+
+        let _ = p.expect_closing_delimiter(m2, Kind.RightParen)
+        p.exit_nl(previous, .Continue)
+    }
+
+    while p.directly_at(Kind.LeftBracket) { content_block(mut p) }
+
+    p.wrap(m, Kind.Args)
+}
+
+/// Parses a single argument in an argument list.
+priv fn arg(mut p: Parser, mut seen: Set<str>) {
+    let m = p.marker()
+
+    // Parses a spread argument: `..args`.
+    if p.eat_if(Kind.Dots) {
+        code_expr(mut p)
+        p.wrap(m, Kind.Spread)
+        return
+    }
+
+    // Parses a normal positional argument or an argument name.
+    let was_at_expr = p.at_set(set_code_expr())
+    let text = p.current_text()
+    code_expr(mut p)
+
+    // Parses a named argument: `thickness: 12pt`.
+    if p.eat_if(Kind.Colon) {
+        // Recover from bad argument name.
+        if was_at_expr {
+            if p.nodes[m].kind != Kind.Ident {
+                p.nodes[m].expected("identifier")
+            } else if !seen.insert(text.clone()) {
+                p.nodes[m].convert_to_error("duplicate argument: $text")
+            }
+        }
+
+        code_expr(mut p)
+        p.wrap(m, Kind.Named)
+    }
+}
+
+/// Parses a closure's parameters: `(x, y)`.
+priv fn params(mut p: Parser) {
+    let m = p.marker()
+    let param_set = set_param()
+    let previous = p.enter_nl(.Continue)
+    p.assert_at(Kind.LeftParen)
+
+    let seen: Set<str> = []
+    let sink = false
+
+    while !p.token.kind.is_terminator() {
+        if !p.at_set(param_set) {
+            p.unexpected()
+            continue
+        }
+
+        param(mut p, mut seen, mut sink)
+
+        if !p.token.kind.is_terminator() {
+            let _ = expect_comma(mut p)
+        }
+    }
+
+    let _ = p.expect_closing_delimiter(m, Kind.RightParen)
+    p.exit_nl(previous, .Continue)
+    p.wrap(m, Kind.Params)
+}
+
+/// Parses a single parameter in a parameter list.
+priv fn param(mut p: Parser, mut seen: Set<str>, mut sink: bool) {
+    let m = p.marker()
+
+    // Parses argument sink: `..sink`.
+    if p.eat_if(Kind.Dots) {
+        if p.at_set(set_pattern_leaf()) {
+            pattern_leaf(mut p, false, mut seen, "parameter")
+        }
+        p.wrap(m, Kind.Spread)
+        if sink {
+            p.nodes[m].convert_to_error("only one argument sink is allowed")
+        }
+        sink = true
+        return
+    }
+
+    // Parses a normal positional parameter or a parameter name.
+    let was_at_pat = p.at_set(set_pattern())
+    pattern(mut p, false, mut seen, "parameter")
+
+    // Parses a named parameter: `thickness: 12pt`.
+    if p.eat_if(Kind.Colon) {
+        // Recover from bad parameter name.
+        if was_at_pat && p.nodes[m].kind != Kind.Ident {
+            p.nodes[m].expected("identifier")
+        }
+
+        code_expr(mut p)
+        p.wrap(m, Kind.Named)
+    }
+}
+
+/// Parses a binding or reassignment pattern.
+///
+/// `dupe` names the thing a duplicate is reported as; empty means "binding".
+priv fn pattern(mut p: Parser, reassignment: bool, mut seen: Set<str>, dupe: str) {
+    if !p.increase_depth() { return }
+    match p.token.kind {
+        Kind.Underscore => p.eat()
+        Kind.LeftParen => destructuring_or_parenthesized(mut p, reassignment, mut seen)
+        _ => pattern_leaf(mut p, reassignment, mut seen, dupe)
+    }
+    p.depth -= 1
+}
+
+/// Parses a destructuring pattern or just a parenthesized pattern.
+priv fn destructuring_or_parenthesized(mut p: Parser, reassignment: bool, mut seen: Set<str>) {
+    let sink = false
+    let count: u64 = 0
+    let maybe_just_parens = true
+
+    let m = p.marker()
+    let item_set = set_destructuring_item()
+    let previous = p.enter_nl(.Continue)
+    p.assert_at(Kind.LeftParen)
+
+    while !p.token.kind.is_terminator() {
+        if !p.at_set(item_set) {
+            p.unexpected()
+            continue
+        }
+
+        destructuring_item(mut p, reassignment, mut seen, mut maybe_just_parens, mut sink)
+        count += 1
+
+        if !p.token.kind.is_terminator() && expect_comma(mut p) {
+            maybe_just_parens = false
+        }
+    }
+
+    let _ = p.expect_closing_delimiter(m, Kind.RightParen)
+    p.exit_nl(previous, .Continue)
+
+    if maybe_just_parens && count == 1 && !sink {
+        p.wrap(m, Kind.Parenthesized)
+    } else {
+        p.wrap(m, Kind.Destructuring)
+    }
+}
+
+/// Parses an expected comma in a parenthesized grouping or adds an error if
+/// there was no comma. Returns whether a comma was parsed.
+///
+/// Also adds a nice error/hint for a common case where users accidentally
+/// insert a space between a number and a numeric suffix, e.g. `(1.5 pt,)`
+/// instead of `(1.5pt,)`. And if there is a comma after the suffix, we do eat
+/// it and return `true`.
+priv fn expect_comma(mut p: Parser) -> bool {
+    if p.eat_if(Kind.Comma) { return true }
+
+    let number_len = number_before_suffix(p)
+    if number_len is .Some(len) {
+        let number_end = p.token.prev_end
+        let number: str = p.lexer.text[(number_end - len)..number_end]
+        let suffix = p.current_text()
+        // We don't use `convert_to_error` here because we want to overwrite the
+        // error message for any suffix nodes that were a lexer error. For
+        // instance if a `%` is treated as an invalid character in code mode.
+        p.token.kind = Kind.Error
+        p.token.node = Node.error("expected comma, but found numeric suffix", suffix)
+        p.token.node.hint("if you meant to use a unit, try `$number$suffix` instead")
+        // Match how `expected` treats errors, and still eat a following comma.
+        p.trim_errors()
+        p.eat()
+        p.eat_if(Kind.Comma)
+    } else {
+        p.expected("comma")
+        false
+    }
+}
+
+/// If the current token is a numeric suffix (a unit name like `pt` or `%`)
+/// directly preceded by a number, return the length of the number's text.
+///
+/// Does not check for nondecimal integers.
+priv fn number_before_suffix(p: Parser) -> Option<u64> {
+    if p.had_newline() || !is_unit(p.current_text()) { return .None }
+
+    // Find the rightmost child of the previous node.
+    let trivia_start = p.before_trivia()
+    if trivia_start == 0 { return .None }
+    rightmost_number_len(p.nodes[trivia_start - 1])
+}
+
+priv fn rightmost_number_len(node: Node) -> Option<u64> {
+    if node.kind == Kind.Int || node.kind == Kind.Float { return .Some(node.len) }
+    let count = node.children.len()
+    if count == 0 { return .None }
+    rightmost_number_len(node.children[count - 1])
+}
+
+/// Parses an item in a destructuring pattern.
+priv fn destructuring_item(mut p: Parser, reassignment: bool, mut seen: Set<str>, mut maybe_just_parens: bool, mut sink: bool) {
+    let m = p.marker()
+
+    // Parse destructuring sink: `..rest`.
+    if p.eat_if(Kind.Dots) {
+        if p.at_set(set_pattern_leaf()) {
+            pattern_leaf(mut p, reassignment, mut seen, "")
+        }
+        p.wrap(m, Kind.Spread)
+        if sink {
+            p.nodes[m].convert_to_error("only one destructuring sink is allowed")
+        }
+        sink = true
+        return
+    }
+
+    // Parse a normal positional pattern or a destructuring key.
+    let was_at_pat = p.at_set(set_pattern())
+
+    // We must use a full checkpoint here (can't just peek with the lexer)
+    // because there may be trivia between the identifier and the colon we
+    // need to skip.
+    let checkpoint = p.checkpoint()
+    if !(p.eat_if(Kind.Ident) && p.at(Kind.Colon)) {
+        p.restore(checkpoint)
+        pattern(mut p, reassignment, mut seen, "")
+    }
+
+    // Parse named destructuring item.
+    if p.eat_if(Kind.Colon) {
+        // Recover from bad named destructuring.
+        if was_at_pat && p.nodes[m].kind != Kind.Ident {
+            p.nodes[m].expected("identifier")
+        }
+
+        pattern(mut p, reassignment, mut seen, "")
+        p.wrap(m, Kind.Named)
+        maybe_just_parens = false
+    }
+}
+
+/// Parses a leaf in a pattern - either an identifier or an expression
+/// depending on whether it's a binding or reassignment pattern.
+priv fn pattern_leaf(mut p: Parser, reassignment: bool, mut seen: Set<str>, dupe: str) {
+    if p.token.kind.is_keyword() {
+        let at = p.nodes.len()
+        p.eat()
+        p.nodes[at].expected("pattern")
+        return
+    } else if !p.at_set(set_pattern_leaf()) {
+        p.expected("pattern")
+        return
+    }
+
+    let m = p.marker()
+    let text = p.current_text()
+
+    // We parse an atomic expression even though we only want an identifier for
+    // better error recovery. We can mark the whole expression as unexpected
+    // instead of going through its pieces one by one.
+    code_expr_prec(mut p, true, 0)
+
+    if !reassignment {
+        if p.nodes[m].kind == Kind.Ident {
+            if !seen.insert(text.clone()) {
+                let what: str = if dupe.is_empty() { "binding" } else { dupe.clone() }
+                p.nodes[m].convert_to_error("duplicate $what: $text")
+            }
+        } else {
+            p.nodes[m].expected("pattern")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+/// Manages parsing a stream of tokens into a tree of nodes.
+///
+/// The implementation presents an interface that investigates a current `token`
+/// with a kind and can take one of the following actions:
+///
+/// 1. Eat a token: push `token` onto the `nodes` vector as a leaf node and
+///    prepare a new `token` by calling into the lexer.
+/// 2. Wrap nodes from a marker to the end of `nodes` (excluding `token` and any
+///    attached trivia) into an inner node of a specific kind.
+/// 3. Produce or convert nodes into an error node when something expected is
+///    missing or something unexpected is found.
+///
+/// Overall the parser produces a nested tree of nodes as a "Concrete Syntax
+/// Tree." The raw Concrete Syntax Tree should contain the entire source text.
+///
+/// ### Modes
+///
+/// The parser manages the transitions between the three modes of Typst through
+/// syntax modes (`Mode`) and newline modes (`AtNewline`).
+///
+/// The syntax modes map to the three Typst modes and are stored in the lexer,
+/// changing which kinds it will generate.
+///
+/// The newline mode is used to determine whether a newline should end the
+/// current expression. If so, the parser temporarily changes `token`'s kind to
+/// a fake `Kind.End`. When the parser exits the mode the original kind is
+/// restored.
+priv struct Parser {
+    /// A lexer over the source text with multiple modes. Defines the boundaries
+    /// of tokens and determines their kind. Contains the `Mode` defining our
+    /// current Typst mode, and owns the source text.
+    lexer: Lexer
+    /// The newline mode: whether to insert a temporary end at newlines.
+    nl_mode: AtNewline
+    /// The current token under inspection, not yet present in `nodes`. This
+    /// acts like a single item of lookahead for the parser.
+    ///
+    /// When wrapping, this is _not_ included in the wrapped nodes.
+    token: Token
+    /// Nodes representing the concrete syntax tree of previously parsed text.
+    /// In Code and Math, includes previously parsed trivia, but not `token`.
+    nodes: Vec<Node>
+    /// Parser checkpoints for a given text index. Used for efficient parser
+    /// backtracking similar to packrat parsing. See comments above in
+    /// `expr_with_paren`.
+    memo: Map<u64, Memo>
+    /// The current expression nesting depth.
+    depth: u64
+}
+
+/// A single token returned from the lexer with a cached kind and a record of
+/// preceding trivia.
+priv struct Token {
+    /// The kind of the current token.
+    kind: Kind
+    /// The node of the current token, ready to be eaten and pushed onto the
+    /// end of `nodes`.
+    node: Node
+    /// The number of preceding trivia before this token.
+    n_trivia: u64
+    /// Whether this token's preceding trivia contained a newline.
+    newline: bool
+    /// The column of the start of the token in its line, if the newline
+    /// reports one. Only set if `newline`.
+    column: Option<u64>
+    /// Whether any of our newlines were paragraph breaks. Only set if `newline`.
+    parbreak: bool
+    /// The index into the text of the start of our current token (the end is
+    /// stored as the lexer's cursor).
+    start: u64
+    /// The index into the text of the end of the previous token.
+    prev_end: u64
+}
+
+/// How to proceed with parsing when at a newline.
+@derive(Copy, Eq)
+priv enum AtNewline {
+    /// Continue at newlines.
+    Continue
+    /// Stop at any newline.
+    Stop
+    /// Continue only if there is a continuation with `else` or `.` (Code only).
+    ContextualContinue
+    /// Stop only at a parbreak, not normal newlines (Markup only).
+    StopParBreak
+    /// Require that the token's column be greater or equal to a column (Markup
+    /// only).
+    RequireColumn(u64)
+}
+
+/// Whether to stop at a newline or continue based on the current context.
+priv fn AtNewline.stop_at(mode: AtNewline, column: Option<u64>, parbreak: bool, kind: Kind) -> bool {
+    match mode {
+        .Continue => false
+        .Stop => true
+        .ContextualContinue => kind != Kind.Else && kind != Kind.Dot
+        .StopParBreak => parbreak
+        // When there is no column, the newline doesn't start a column, and we
+        // continue parsing. This may happen on the boundary of syntax modes,
+        // since we only report a column in Markup.
+        .RequireColumn(min_col) => if column is .Some(c) { c <= min_col } else { false }
+    }
+}
+
+/// The modes to restore when leaving `enter_modes`.
+@derive(Copy)
+priv struct ModeGuard {
+    previous_mode: Mode
+    mode: Mode
+    previous_nl: AtNewline
+    nl: AtNewline
+}
+
+/// A previously parsed range of nodes and the parser state after it.
+priv struct Memo {
+    nodes: Vec<Node>
+    cursor: u64
+    mode: Mode
+    token: Token
+}
+
+/// A checkpoint of the parser which can fully restore it to a previous state.
+priv struct Checkpoint {
+    node_len: u64
+    cursor: u64
+    mode: Mode
+    token: Token
+}
+
+// Creating/Consuming the parser and getting info about the current token.
+
+/// Create a new parser for the text in the given syntax mode.
+priv fn Parser.new(text: str, mode: Mode) -> Parser {
+    let placeholder = Token { kind: Kind.End, node: Node.leaf(Kind.End, ""), n_trivia: 0, newline: false, column: .None, parbreak: false, start: 0, prev_end: 0 }
+    // Room for a node per eight bytes of text spares most regrowth of the
+    // node stack: measured, a sixteenth is worse and a quarter no better.
+    let nodes: Vec<Node> = Vec.with_capacity(text.len() / 8 + 16)
+    let p = Parser { lexer: Lexer.new(text, mode), nl_mode: .Continue, token: move placeholder, nodes: move nodes, memo: [], depth: 0 }
+    p.token = p.lex()
+    p
+}
+
+/// Consume the parser, generating a single top-level node.
+priv fn Parser.finish_into(mut p: Parser, kind: Kind) -> Node {
+    assert p.at(Kind.End)
+    Node.inner(kind, std.mem.replace(mut p.nodes, []))
+}
+
+/// Whether the current token is a given kind.
+priv fn Parser.at(p: Parser, kind: Kind) -> bool { p.token.kind == kind }
+
+/// Whether the current token is contained in a set.
+priv fn Parser.at_set(p: Parser, set: KindSet) -> bool { set.contains(p.token.kind) }
+
+/// Whether we're at the end of the token stream.
+///
+/// Note: This might be a fake end due to the newline mode.
+priv fn Parser.end(p: Parser) -> bool { p.token.kind == Kind.End }
+
+/// If we're at the given `kind` with no preceding trivia tokens.
+priv fn Parser.directly_at(p: Parser, kind: Kind) -> bool {
+    p.token.kind == kind && p.token.n_trivia == 0
+}
+
+/// Whether `token` had any preceding trivia.
+priv fn Parser.had_trivia(p: Parser) -> bool { p.token.n_trivia > 0 }
+
+/// Whether `token` had a newline among any of its preceding trivia.
+priv fn Parser.had_newline(p: Parser) -> bool { p.token.newline }
+
+/// The number of characters until the most recent newline from the start of
+/// the current token. Uses a cached value from the newline mode if present.
+priv fn Parser.current_column(p: Parser) -> u64 {
+    if p.token.column is .Some(column) { column } else { p.lexer.column(p.token.start) }
+}
+
+/// The current token's text.
+priv fn Parser.current_text(p: Parser) -> str {
+    p.lexer.text[p.token.start..p.lexer.pos].clone()
+}
+
+// The main parsing interface for generating tokens and eating/modifying nodes.
+
+/// A marker that will point to the current token in the parser once it's
+/// been eaten.
+priv fn Parser.marker(p: Parser) -> u64 { p.nodes.len() }
+
+/// A marker that will point to first trivia before this token in the
+/// parser (or the token itself if no trivia precede it).
+priv fn Parser.before_trivia(p: Parser) -> u64 { p.nodes.len() - p.token.n_trivia }
+
+/// Eat the token if at `kind`. Returns `true` if eaten.
+///
+/// Note: In Math and Code, this will ignore trivia in front of the `kind`.
+priv fn Parser.eat_if(mut p: Parser, kind: Kind) -> bool {
+    let at = p.at(kind)
+    if at { p.eat() }
+    at
+}
+
+/// Assert that we are at the given kind and eat it. This should be used when
+/// moving between functions that expect to start with a specific token.
+priv fn Parser.assert_at(mut p: Parser, kind: Kind) {
+    assert p.token.kind == kind
+    p.eat()
+}
+
+/// Convert the current token's kind and eat it.
+priv fn Parser.convert_and_eat(mut p: Parser, kind: Kind) {
+    // Only need to replace the node here.
+    p.token.node.convert_to_kind(kind)
+    p.eat()
+}
+
+/// Eat the current token by saving it to the `nodes` vector, then move
+/// the lexer forward to prepare a new token.
+priv fn Parser.eat(mut p: Parser) {
+    let node = std.mem.replace(mut p.token.node, Node.leaf(Kind.End, ""))
+    p.nodes.push(move node)
+    p.token = p.lex()
+}
+
+/// Detach the parsed trivia nodes from this token (but not newline info) so
+/// that subsequent wrapping will include the trivia.
+priv fn Parser.flush_trivia(mut p: Parser) {
+    p.token.n_trivia = 0
+    p.token.prev_end = p.token.start
+}
+
+/// Remove the nodes from `start` up to (but excluding) `end` and return them
+/// in order. The nodes after `end` move down to close the gap.
+priv fn remove_range(mut nodes: Vec<Node>, start: u64, end: u64) -> Vec<Node> {
+    if end <= start { return [] }
+    let count = end - start
+    let removed: Vec<Node> = Vec.with_capacity(count)
+    for i in start..end {
+        removed.push(std.mem.replace(mut nodes[i], Node { kind: Kind.End }))
+    }
+    let len = nodes.len()
+    for i in end..len { nodes.swap(i - count, i) }
+    nodes.truncate(len - count)
+    removed
+}
+
+/// Insert a node at the given index.
+priv fn insert_node(mut nodes: Vec<Node>, at: u64, move node: Node) {
+    nodes.push(move node)
+    let i = nodes.len() - 1
+    while i > at {
+        nodes.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+/// Wrap the nodes from a marker up to (but excluding) the current token in
+/// a new inner node of the given kind. This is an easy interface for creating
+/// nested syntax nodes _after_ having parsed their children.
+priv fn Parser.wrap(mut p: Parser, from: u64, kind: Kind) {
+    let to = p.before_trivia()
+    let start = std.num.min(from, to)
+    let children = remove_range(mut p.nodes, start, to)
+    insert_node(mut p.nodes, start, Node.inner(kind, move children))
+}
+
+/// Wrap the nodes from a marker up to (but excluding) the current token in
+/// a new error node with the given message. This is an easy interface for
+/// creating a syntax error _after_ having parsed its children.
+priv fn Parser.wrap_error(mut p: Parser, from: u64, message: str) {
+    let to = p.before_trivia()
+    let start = std.num.min(from, to)
+    let removed = remove_range(mut p.nodes, start, to)
+    let len: u64 = 0
+    for node in removed { len += node.len }
+    let end = p.token.prev_end
+    insert_node(mut p.nodes, start, Node.error(message, p.lexer.text[(end - len)..end]))
+}
+
+/// Parse within the syntax mode for subsequent tokens (does not change the
+/// current token). `exit_modes` may re-lex the final token.
+priv fn Parser.enter_modes(mut p: Parser, mode: Mode, stop: AtNewline) -> ModeGuard {
+    let guard = ModeGuard { previous_mode: p.lexer.mode, mode, previous_nl: p.nl_mode, nl: stop }
+    p.lexer.mode = mode
+    p.nl_mode = stop
+    guard
+}
+
+priv fn Parser.exit_modes(mut p: Parser, guard: ModeGuard) {
+    p.exit_nl(guard.previous_nl, guard.nl)
+    if guard.mode != guard.previous_mode {
+        p.lexer.mode = guard.previous_mode
+        p.lexer.jump(p.token.prev_end)
+        p.nodes.truncate(p.nodes.len() - p.token.n_trivia)
+        p.token = p.lex()
+    }
+}
+
+/// Parse within the newline mode for subsequent tokens (does not change the
+/// current token). Returns the previous mode, to pass to `exit_nl`.
+priv fn Parser.enter_nl(mut p: Parser, mode: AtNewline) -> AtNewline {
+    let previous = p.nl_mode
+    p.nl_mode = mode
+    previous
+}
+
+/// Leave a newline mode. This may change the final token's kind.
+priv fn Parser.exit_nl(mut p: Parser, previous: AtNewline, mode: AtNewline) {
+    p.nl_mode = previous
+    if p.token.newline && mode != previous {
+        // Restore our actual token's kind or insert a fake end.
+        let actual_kind = p.token.node.kind
+        if previous.stop_at(p.token.column, p.token.parbreak, actual_kind) {
+            p.token.kind = Kind.End
+        } else {
+            p.token.kind = actual_kind
+        }
+    }
+}
+
+/// Move the lexer forward and prepare the current token. In Code, this
+/// might insert a temporary `Kind.End` based on our newline mode.
+priv fn Parser.lex(mut p: Parser) -> Token {
+    let prev_end = p.lexer.pos
+    let start = prev_end
+    let node = p.lexer.next()
+    let n_trivia: u64 = 0
+    let space_with_newline = false
+    let parbreak = false
+
+    while node.kind.is_trivia() {
+        space_with_newline = space_with_newline || node.kind == Kind.SpaceWithNewline
+        parbreak = parbreak || node.kind == Kind.Parbreak
+        n_trivia += 1
+        start = p.lexer.pos
+        let next = p.lexer.next()
+        p.nodes.push(std.mem.replace(mut node, move next))
+    }
+
+    let kind = node.kind
+    let newline = space_with_newline || parbreak
+    let column: Option<u64> = .None
+    if newline {
+        if p.lexer.mode == Mode.Markup { column = .Some(p.lexer.column(start)) }
+        if p.nl_mode.stop_at(column, parbreak, kind) {
+            // Insert a temporary `Kind.End` to halt the parser.
+            // The actual kind will be restored from `node` later.
+            kind = Kind.End
+        }
+    }
+
+    Token { kind, node: move node, n_trivia, newline, column, parbreak, start, prev_end }
+}
+
+// The memoization interface.
+
+/// Store the already parsed nodes and the parser state into the memo map.
+priv fn Parser.memoize_parsed_nodes(mut p: Parser, key: u64, prev_len: u64) {
+    let nodes = p.nodes.slice(prev_len, p.nodes.len())
+    p.memo.insert(key, Memo { nodes: move nodes, cursor: p.lexer.pos, mode: p.lexer.mode, token: p.token.clone() })
+}
+
+/// Try to load a memoized result. Returns whether there was one.
+priv fn Parser.restore_memo(mut p: Parser, key: u64) -> bool {
+    let entry = p.memo.get_cloned(key)
+    let .Some(memo) = entry else { return false }
+    for node in memo.nodes { p.nodes.push(node.clone()) }
+    // It's important that we don't truncate the nodes vector since it may
+    // have grown or shrunk (due to other memoization or error reporting)
+    // since we made this checkpoint.
+    p.lexer.jump(memo.cursor)
+    p.lexer.mode = memo.mode
+    p.token = memo.token.clone()
+    true
+}
+
+/// Restore the parser to the state at a checkpoint.
+priv fn Parser.restore(mut p: Parser, checkpoint: Checkpoint) {
+    p.nodes.truncate(checkpoint.node_len)
+    p.lexer.jump(checkpoint.cursor)
+    p.lexer.mode = checkpoint.mode
+    p.token = checkpoint.token.clone()
+}
+
+/// Save a checkpoint of the parser state.
+priv fn Parser.checkpoint(p: Parser) -> Checkpoint {
+    Checkpoint { node_len: p.nodes.len(), cursor: p.lexer.pos, mode: p.lexer.mode, token: p.token.clone() }
+}
+
+// Functions for eating expected or unexpected tokens and generating errors if
+// we don't get what we expect.
+
+/// Consume the given `kind` or produce an error.
+priv fn Parser.expect(mut p: Parser, kind: Kind) -> bool {
+    let at = p.at(kind)
+    if at {
+        p.eat()
+    } else if kind == Kind.Ident && p.token.kind.is_keyword() {
+        p.trim_errors()
+        let index = p.nodes.len()
+        p.eat()
+        p.nodes[index].expected(kind.name())
+    } else {
+        p.expected(kind.name())
+    }
+    at
+}
+
+/// Consume the given closing delimiter or produce an error for the matching
+/// opening delimiter at `open`.
+priv fn Parser.expect_closing_delimiter(mut p: Parser, open: u64, kind: Kind) -> bool {
+    let at = p.eat_if(kind)
+    if !at { p.nodes[open].convert_to_error("unclosed delimiter") }
+    at
+}
+
+/// Produce an error that the given `thing` was expected. If the parser is
+/// at an erroneous token, this will instead eat that token and continue.
+priv fn Parser.expected(mut p: Parser, thing: str) {
+    if p.token.kind.is_error() {
+        // If we encounter an erroneous token when something was expected,
+        // we need to actually consume the token. If we don't, and we then
+        // proceed to exit our current lexing mode, the token could be lexed
+        // again in a different mode.
+        p.trim_errors()
+        p.eat()
+    } else if !p.after_error() {
+        p.expected_at(p.before_trivia(), thing)
+    }
+}
+
+/// Whether the last non-trivia node is an error.
+priv fn Parser.after_error(p: Parser) -> bool {
+    let trivia_start = p.before_trivia()
+    trivia_start > 0 && p.nodes[trivia_start - 1].kind.is_error()
+}
+
+/// Produce an error that the given `thing` was expected at the position
+/// of the marker `m`.
+priv fn Parser.expected_at(mut p: Parser, m: u64, thing: str) {
+    insert_node(mut p.nodes, m, Node.error("expected $thing", ""))
+}
+
+/// Add a hint to a trailing error, such as after calling `expected` or
+/// `unexpected`.
+priv fn Parser.hint(mut p: Parser, hint: str) {
+    let trivia_start = p.before_trivia()
+    if trivia_start > 0 { p.nodes[trivia_start - 1].hint(hint) }
+}
+
+/// Consume the next token (if any) and produce an error stating that it was
+/// unexpected.
+priv fn Parser.unexpected(mut p: Parser) {
+    p.trim_errors()
+    let index = p.nodes.len()
+    p.eat()
+    p.nodes[index].unexpected()
+}
+
+/// Remove trailing errors with zero length.
+priv fn Parser.trim_errors(mut p: Parser) {
+    let end = p.before_trivia()
+    let start = end
+    while start > 0 && p.nodes[start - 1].kind.is_error() && p.nodes[start - 1].is_empty() {
+        start -= 1
+    }
+    for _ in start..end {
+        let _ = p.nodes.try_remove(start)
+    }
+}
+
+/// Check if the maximum depth has been exceeded. If so, generate an error
+/// and try to make a best effort recovery using the `stop_set` as a guide.
+///
+/// This function isn't strictly necessary, but it is an optimization to
+/// generate one combined error instead of an error message for every
+/// balanced set of tokens. In the pathological case an error would be
+/// generated by `increase_depth` for every single token until the `stop_set`
+/// of the parent function is reached.
+priv fn Parser.check_depth_until(mut p: Parser, stop_set: KindSet) -> bool {
+    if p.depth < MAX_DEPTH {
+        true
+    } else {
+        p.depth_check_error(true, stop_set)
+        false
+    }
+}
+
+/// Check if the maximum depth has been exceeded. If so, generate an error
+/// and try to make a best effort recovery. Otherwise increase the depth; the
+/// caller decreases it again when done.
+priv fn Parser.increase_depth(mut p: Parser) -> bool {
+    if p.depth < MAX_DEPTH {
+        p.depth += 1
+        true
+    } else {
+        p.depth_check_error(false, KindSet.new())
+        false
+    }
+}
+
+/// Generate an error for an exceeded maximum depth check.
+priv fn Parser.depth_check_error(mut p: Parser, has_stop_set: bool, stop_set: KindSet) {
+    let m = p.marker()
+
+    let balance: u64 = 0
+    // This function has to guarantee some sort of forward progress,
+    // otherwise the parser might loop indefinitely. One token is eaten in
+    // all cases, if that token is an opening delimiter, try to balance the
+    // opening and closing grouping delimiters before continuing.
+    let previous = p.enter_nl(.Continue)
+    while true {
+        // We don't need to add `MathOpening/MathClosing` since they
+        // don't actually contribute to delimiter balance.
+        if p.at(Kind.LeftBracket) || p.at(Kind.LeftBrace) || p.at(Kind.LeftParen) {
+            balance += 1
+        } else if p.at(Kind.RightBracket) || p.at(Kind.RightBrace) || p.at(Kind.RightParen) {
+            if balance > 0 { balance -= 1 }
+        }
+        p.eat()
+
+        let at_stop = !has_stop_set || p.at_set(stop_set)
+        if (balance == 0 && at_stop) || p.end() { break }
+    }
+    p.exit_nl(previous, .Continue)
+
+    p.wrap_error(m, "maximum parsing depth exceeded")
+}

@@ -1,0 +1,127 @@
+// Errors and warnings of a syntax tree, with absolute positions.
+//
+// The Rust `SyntaxNode::errors_and_warnings` reads positions from spans. The
+// nodes here carry none, so positions are computed from node lengths while
+// walking the tree.
+namespace typst.syntax
+
+/// An error or warning in a syntax tree.
+pub struct Diagnostic {
+    /// Whether this is an error; otherwise it is a warning.
+    error: bool
+    /// The byte range of the source text the diagnostic is about.
+    start: u64
+    end: u64
+    message: str
+    hints: Vec<DiagnosticHint>
+}
+
+/// A hint on a diagnostic.
+pub struct DiagnosticHint {
+    text: str
+    /// The byte range of the source text the hint points at, if it has one
+    /// of its own.
+    range: Option<Range>
+}
+
+/// The errors and warnings of a tree whose text starts at byte 0.
+pub struct Diagnostics {
+    errors: Vec<Diagnostic>
+    warnings: Vec<Diagnostic>
+}
+
+/// Collect the errors and warnings of a node and its descendants, each in
+/// pre-order, with the newest warning of a node first.
+pub fn diagnostics(root: Node) -> Diagnostics {
+    let out = Diagnostics { errors: [], warnings: [] }
+    let stack: Vec<Visit> = [Visit { node: root, depth: 0, offset: 0 }]
+    while stack.try_pop() is .Some(visit) {
+        collect_diagnostics(visit.node, visit.offset, mut out)
+        if visit.node.inner { push_children(mut stack, visit) }
+    }
+    out
+}
+
+/// Collect the errors and warnings of a node itself.
+priv fn collect_diagnostics(node: Node, offset: u64, mut out: Diagnostics) {
+    let .Some(boxed) = node.problems else { return }
+    let problems = boxed.view()
+    let whole = Range { start: offset, end: offset + node.len }
+    let i = problems.warnings.len()
+    while i > 0 {
+        i -= 1
+        let range = absolute(problems.warnings[i].range, offset) ?? whole
+        out.warnings.push(Diagnostic { error: false, start: range.start, end: range.end, message: problems.warnings[i].message.clone(), hints: absolute_hints(problems.warnings[i].hints, offset) })
+    }
+
+    if node.kind == Kind.Error {
+        out.errors.push(Diagnostic { error: true, start: whole.start, end: whole.end, message: problems.message.clone(), hints: absolute_hints(problems.hints, offset) })
+    }
+}
+
+/// Turn a range relative to a node into one of the source text.
+priv fn absolute(range: Option<Range>, offset: u64) -> Option<Range> {
+    let .Some(r) = range else { return .None }
+    .Some(Range { start: offset + r.start, end: offset + r.end })
+}
+
+priv fn absolute_hints(hints: Vec<Hint>, offset: u64) -> Vec<DiagnosticHint> {
+    let out: Vec<DiagnosticHint> = []
+    for hint in hints {
+        out.push(DiagnosticHint { text: hint.text.clone(), range: absolute(hint.range, offset) })
+    }
+    out
+}
+
+/// A position in a text, as the Rust `Lines::byte_to_line_column` gives it.
+@derive(Copy, Eq)
+pub struct Position {
+    /// The number of lines before the position.
+    line: u64
+    /// The number of characters between the start of the line and the
+    /// position.
+    column: u64
+}
+
+/// The line and column of a byte offset, which must lie on a character
+/// boundary of the text.
+pub fn line_column(text: str, offset: u64) -> Position {
+    let line: u64 = 0
+    let column: u64 = 0
+    let at: u64 = 0
+    while at < offset && at < text.len() {
+        let decoded = char_at(text, at)
+        let next = at + decoded.len
+        if is_newline(decoded.c) {
+            if decoded.c == '\r' && next < text.len() && text.byte(next) == '\n' { next += 1 }
+            if next > offset {
+                // Between a carriage return and its line feed.
+                column += 1
+                break
+            }
+            line += 1
+            column = 0
+        } else {
+            column += 1
+        }
+        at = next
+    }
+    Position { line, column }
+}
+
+/// Describe the diagnostics of a text for a reader: one line per error and
+/// warning, as `<name>:<line>:<column>: error: <message>` with lines and
+/// columns counted from one, each followed by its hints. Errors come first.
+pub fn report(name: str, text: str, found: Diagnostics) -> str {
+    let out: str = ""
+    for diagnostic in found.errors { push_report(mut out, name, text, diagnostic) }
+    for diagnostic in found.warnings { push_report(mut out, name, text, diagnostic) }
+    out
+}
+
+priv fn push_report(mut out: str, name: str, text: str, diagnostic: Diagnostic) {
+    let position = line_column(text, diagnostic.start)
+    let severity: str = if diagnostic.error { "error" } else { "warning" }
+    out.push("$name:${position.line + 1}:${position.column + 1}: $severity: ${diagnostic.message}\n")
+    for hint in diagnostic.hints { out.push("  hint: ${hint.text}\n") }
+}

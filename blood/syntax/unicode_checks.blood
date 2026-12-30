@@ -1,0 +1,123 @@
+// Checks of the port's Unicode data: its grapheme segmentation against
+// Unicode's own tests, and its character classes against the Rust lexer's.
+namespace typst.syntax.unicode_checks
+
+/// The most problems of each kind that are described in the log.
+const MAX_LOGGED: u64 = 40
+
+/// The outcome of running Unicode's grapheme break tests.
+pub struct BreakReport {
+    tests: u64 = 0
+    failed: u64 = 0
+    log: str = ""
+}
+
+/// Run the tests of a `GraphemeBreakTest.txt` of the Unicode Character
+/// Database against this port's segmentation.
+///
+/// Each line lists code points in hex, with `÷` where a cluster boundary is
+/// and `×` where there is none. `#` starts a comment. Fails if a line is not
+/// of that form or the text holds no test at all.
+pub fn compare_breaks(tests: str) -> BreakReport fails { std.Malformed } {
+    let report = BreakReport {}
+    let lines = tests.split("\n")
+    for number in 0..lines.len() {
+        let line: str = lines[number].clone()
+        let text: str = ""
+        let expected: str = ""
+        let boundary = false
+        let at: u64 = 0
+        while at < line.len() {
+            let decoded = typst.syntax.char_at(line, at)
+            if decoded.c == '#' { break }
+            if decoded.c == 0xF7 {
+                boundary = true
+                at += decoded.len
+            } else if decoded.c == 0xD7 {
+                boundary = false
+                at += decoded.len
+            } else if decoded.c == ' ' || decoded.c == '\t' || decoded.c == '\r' {
+                at += decoded.len
+            } else {
+                let end = at
+                while end < line.len() && typst.syntax.is_ascii_hexdigit(line.byte(end).to_u32()) { end += 1 }
+                let .Some(c) = typst.syntax.codepoint_from_hex(line, at, end) else { fail std.Malformed { at } }
+                if boundary {
+                    std.text.push_u64(mut expected, text.len())
+                    expected.push(" ")
+                }
+                std.text.push_scalar(mut text, c)
+                at = end
+            }
+        }
+        if text.is_empty() { continue }
+
+        report.tests += 1
+        let actual = typst.syntax.corpus.grapheme_boundaries(text)
+        if actual != expected {
+            report.failed += 1
+            if report.failed <= MAX_LOGGED {
+                report.log.push("BREAKS differ in line ${number + 1}: clusters start at ${expected}per Unicode, at ${actual}here\n")
+            }
+        }
+    }
+    if report.tests == 0 { fail std.Malformed { at: 0 } }
+    report
+}
+
+/// The names of the character classes in a class file, by bit.
+const CLASS_NAMES: [str; 11] = ["xid_start", "xid_continue", "whitespace", "alphabetic", "numeric", "cjk_script", "math_opening", "math_closing", "newline", "id_start", "id_continue"]
+
+/// The classes of a code point as this port computes them, as a bit set in
+/// the order of `CLASS_NAMES`.
+priv fn class_bits(c: u32) -> u64 {
+    let bits: u64 = 0
+    if typst.syntax.is_xid_start(c) { bits |= 1 }
+    if typst.syntax.is_xid_continue(c) { bits |= 2 }
+    if typst.syntax.is_whitespace(c) { bits |= 4 }
+    if typst.syntax.is_alphabetic(c) { bits |= 8 }
+    if typst.syntax.is_numeric(c) { bits |= 16 }
+    if typst.syntax.is_cjk_script(c) { bits |= 32 }
+    if typst.syntax.is_math_opening(c) { bits |= 64 }
+    if typst.syntax.is_math_closing(c) { bits |= 128 }
+    if typst.syntax.is_newline(c) { bits |= 256 }
+    if typst.syntax.is_id_start(c) { bits |= 512 }
+    if typst.syntax.is_id_continue(c) { bits |= 1024 }
+    bits
+}
+
+/// The outcome of comparing character classes.
+pub struct ClassReport {
+    /// Code points compared (all but the surrogates).
+    checked: u64 = 0
+    mismatched: u64 = 0
+    log: str = ""
+}
+
+/// Compare this port's character classes with the oracle's for every code
+/// point. The data holds a little-endian `u16` bit set per code point.
+pub fn compare_classes(data: Vec<u8>) -> ClassReport fails { std.Malformed } {
+    if data.len() != 0x110000 * 2 { fail std.Malformed { at: data.len() } }
+    let report = ClassReport {}
+    for cp in 0..0x110000 {
+        if cp >= 0xD800 && cp <= 0xDFFF { continue }
+        let expected = data[cp * 2].to_u64() | (data[cp * 2 + 1].to_u64() << 8)
+        let actual = class_bits(cp.to_u32())
+        report.checked += 1
+        if actual == expected { continue }
+        report.mismatched += 1
+        if report.mismatched > MAX_LOGGED { continue }
+        report.log.push("CLASS U+")
+        std.text.push_hex_u64_upper(mut report.log, cp, 4)
+        report.log.push(":")
+        for bit in 0..CLASS_NAMES.len() {
+            let mask = 1u64 << bit
+            if (actual & mask) != (expected & mask) {
+                let side: str = if (expected & mask) != 0 { "rust" } else { "blood" }
+                report.log.push(" ${CLASS_NAMES[bit]}(only $side)")
+            }
+        }
+        report.log.push("\n")
+    }
+    report
+}

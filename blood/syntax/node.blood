@@ -1,0 +1,221 @@
+// Port of the tree-building half of `crates/typst-syntax/src/node.rs`.
+//
+// The Rust `SyntaxNode` shares subtrees through `Arc` and carries a span.
+// Here a node owns its children and has no span: the parser never assigns
+// one, and positions are recomputed from lengths where they are needed.
+namespace typst.syntax
+
+/// A half-open byte range.
+@derive(Copy, Eq)
+pub struct Range {
+    start: u64
+    end: u64
+}
+
+/// A hint on an error or warning, optionally targeting a sub-range of the
+/// node's text (relative to the node's start).
+pub struct Hint {
+    text: str
+    range: Option<Range> = .None
+}
+
+/// A warning attached to a node, optionally targeting a sub-range of the
+/// node's text (relative to the node's start).
+pub struct Warning {
+    message: str
+    range: Option<Range> = .None
+    hints: Vec<Hint> = []
+}
+
+/// What only a few nodes have: the message and hints of an error, and
+/// warnings.
+pub struct Problems {
+    /// The error message, for error nodes.
+    message: str = ""
+    /// The hints of an error node.
+    hints: Vec<Hint> = []
+    /// Warnings wrapped around this node, innermost first.
+    warnings: Vec<Warning> = []
+}
+
+/// A node in the untyped syntax tree.
+///
+/// One of three shapes, told apart by `inner` and `kind`:
+/// - a leaf: `kind` and `text`;
+/// - an inner node: `kind`, `len` and `children`;
+/// - an error (`kind == Kind.Error`): `text`, and a message and hints in
+///   `problems`.
+pub struct Node {
+    kind: Kind
+    inner: bool = false
+    /// The byte length of the node in the source text.
+    len: u64 = 0
+    /// The source text of a leaf or error node. Empty for inner nodes.
+    text: str = ""
+    children: Vec<Node> = []
+    /// Set for an error node or a node with warnings. Boxed because the
+    /// parser moves nodes around a lot, and nearly all of them have no
+    /// problems.
+    problems: Option<Box<Problems>> = .None
+}
+
+/// Create a new leaf node.
+pub fn Node.leaf(kind: Kind, text: view str) -> Node {
+    Node { kind, text: text.to_owned(), len: text.len() }
+}
+
+/// Create a new inner node with children.
+pub fn Node.inner(kind: Kind, move children: Vec<Node>) -> Node {
+    let len: u64 = 0
+    for child in children { len += child.len }
+    Node { kind, len, inner: true, children: move children }
+}
+
+/// Create a new error node with a user-presentable message for the given
+/// text. Note that the message is the first argument, and the text causing
+/// the error is the second argument.
+pub fn Node.error(message: view str, text: view str) -> Node {
+    Node { kind: Kind.Error, text: text.to_owned(), len: text.len(), problems: .Some(Box.new(Problems { message: message.to_owned() })) }
+}
+
+/// Return `true` if the length is 0.
+pub fn Node.is_empty(n: Node) -> bool { n.len == 0 }
+
+/// Add a warning message to an existing node.
+pub fn Node.warn(mut n: Node, message: view str) {
+    n.push_warning(Warning { message: message.to_owned() })
+}
+
+/// Add a warning around this node at a particular sub-range of its text.
+pub fn Node.warn_at(mut n: Node, start: u64, end: u64, message: view str) {
+    assert start < end && end <= n.len
+    n.push_warning(Warning { message: message.to_owned(), range: .Some(Range { start, end }) })
+}
+
+/// Add a user-presentable hint to an existing error or warning. Traps if
+/// this is not an error or warning.
+pub fn Node.hint(mut n: Node, hint: view str) {
+    n.push_hint(Hint { text: hint.to_owned() })
+}
+
+/// Add a hint to an existing error or warning at a sub-range of the text.
+pub fn Node.hint_at(mut n: Node, start: u64, end: u64, hint: view str) {
+    assert start < end && end <= n.len
+    n.push_hint(Hint { text: hint.to_owned(), range: .Some(Range { start, end }) })
+}
+
+priv fn Node.push_warning(mut n: Node, move warning: Warning) {
+    let problems = n.take_problems()
+    problems.warnings.push(move warning)
+    n.problems = .Some(Box.new(move problems))
+}
+
+priv fn Node.push_hint(mut n: Node, move hint: Hint) {
+    assert n.problems.is_some()
+    let problems = n.take_problems()
+    let count = problems.warnings.len()
+    if count > 0 {
+        // The outermost warning takes the hint, as in the Rust wrapper.
+        problems.warnings[count - 1].hints.push(move hint)
+    } else {
+        assert n.kind == Kind.Error
+        problems.hints.push(move hint)
+    }
+    n.problems = .Some(Box.new(move problems))
+}
+
+/// Move the node's problems out, leaving it without any.
+priv fn Node.take_problems(mut n: Node) -> Problems {
+    match std.mem.replace(mut n.problems, .None) {
+        .Some(boxed) => {
+            let owned = move boxed
+            owned.take()
+        }
+        .None => Problems {}
+    }
+}
+
+/// A node still to be visited by a walk over a tree.
+///
+/// Trees can be far deeper than `MAX_DEPTH`: that bounds the parser's own
+/// recursion, but each operator of `1+1+...` nests the tree once more. So
+/// walks keep a stack of these instead of recursing.
+@derive(Copy)
+priv struct Visit {
+    node: view Node
+    /// The number of ancestors of the node.
+    depth: u64
+    /// The byte offset of the node in the text of the tree.
+    offset: u64
+}
+
+/// Schedule the children of a visited node, so that they come next and in
+/// order.
+priv fn push_children(mut stack: Vec<Visit>, visit: Visit) {
+    let offset = visit.offset
+    for child in visit.node.children { offset += child.len }
+    let i = visit.node.children.len()
+    while i > 0 {
+        i -= 1
+        offset -= visit.node.children[i].len
+        stack.push(Visit { node: visit.node.children[i], depth: visit.depth + 1, offset })
+    }
+}
+
+/// The full text of the node. For an inner node this walks the tree.
+pub fn Node.full_text(n: Node) -> str {
+    let out: str = ""
+    let stack: Vec<Visit> = [Visit { node: n, depth: 0, offset: 0 }]
+    while stack.try_pop() is .Some(visit) {
+        if visit.node.inner { push_children(mut stack, visit) } else { out.push(visit.node.text) }
+    }
+    out
+}
+
+/// Whether the lengths in the tree are consistent: a leaf or error is as
+/// long as its text, and an inner node as long as its children together.
+pub fn Node.consistent(n: Node) -> bool {
+    let stack: Vec<Visit> = [Visit { node: n, depth: 0, offset: 0 }]
+    while stack.try_pop() is .Some(visit) {
+        if visit.node.inner {
+            let sum: u64 = 0
+            for child in visit.node.children { sum += child.len }
+            if sum != visit.node.len || !visit.node.text.is_empty() { return false }
+            push_children(mut stack, visit)
+        } else if visit.node.len != visit.node.text.len() || !visit.node.children.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+/// Convert the node to another kind.
+///
+/// Traps if trying to convert to or from an error.
+pub fn Node.convert_to_kind(mut n: Node, kind: Kind) {
+    assert kind != Kind.Error && n.kind != Kind.Error
+    n.kind = kind
+}
+
+/// Convert the node to an error, if it isn't already one.
+pub fn Node.convert_to_error(mut n: Node, message: view str) {
+    if n.kind != Kind.Error {
+        n = Node.error(message, n.full_text())
+    }
+}
+
+/// Convert the node to an error stating that the given thing was
+/// expected, but the current kind was found.
+pub fn Node.expected(mut n: Node, expected: str) {
+    let kind = n.kind
+    n.convert_to_error("expected $expected, found ${kind.name()}")
+    if kind.is_keyword() && (expected == "identifier" || expected == "pattern") {
+        let text = n.text.clone()
+        n.hint("keyword `$text` is not allowed as an identifier; try `${text}_` instead")
+    }
+}
+
+/// Convert the node to an error stating it was unexpected.
+pub fn Node.unexpected(mut n: Node) {
+    n.convert_to_error("unexpected ${n.kind.name()}")
+}

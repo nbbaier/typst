@@ -1,0 +1,4 @@
+# Generated corpora and scratch output.
+/build/
+# The Rust oracle's build output.
+/oracle/target/

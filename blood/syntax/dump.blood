@@ -1,0 +1,90 @@
+// A canonical text form of a syntax tree and its diagnostics.
+//
+// The Rust oracle in `../oracle` prints the same form from `typst-syntax`, so
+// that the two parsers can be compared byte for byte:
+//
+//   <depth spaces><Kind> <len>              inner node
+//   <depth spaces><Kind> "<text>"           leaf or error node
+//   E <start>..<end> "<message>"            error (after the tree)
+//   W <start>..<end> "<message>"            warning (after all errors)
+//    H[ <start>..<end>] "<hint>"            hint of the preceding diagnostic
+namespace typst.syntax
+
+/// Dump a tree and its diagnostics.
+pub fn dump(root: Node) -> str {
+    let out: str = ""
+    dump_tree(root, mut out)
+    let found = diagnostics(root)
+    for diagnostic in found.errors { push_diagnostic(mut out, diagnostic) }
+    for diagnostic in found.warnings { push_diagnostic(mut out, diagnostic) }
+    out
+}
+
+priv fn dump_tree(root: Node, mut out: str) {
+    let stack: Vec<Visit> = [Visit { node: root, depth: 0, offset: 0 }]
+    while stack.try_pop() is .Some(visit) {
+        for _ in 0..visit.depth { out.push(" ") }
+        out.push(visit.node.kind.ident())
+        out.push(" ")
+        if visit.node.inner {
+            std.text.push_u64(mut out, visit.node.len)
+            push_children(mut stack, visit)
+        } else {
+            push_escaped(mut out, visit.node.text)
+        }
+        out.push("\n")
+    }
+}
+
+priv fn push_diagnostic(mut out: str, diagnostic: Diagnostic) {
+    out.push(if diagnostic.error { "E" } else { "W" })
+    push_range(mut out, diagnostic.start, diagnostic.end)
+    out.push(" ")
+    push_escaped(mut out, diagnostic.message)
+    out.push("\n")
+    for hint in diagnostic.hints {
+        out.push(" H")
+        if hint.range is .Some(range) { push_range(mut out, range.start, range.end) }
+        out.push(" ")
+        push_escaped(mut out, hint.text)
+        out.push("\n")
+    }
+}
+
+priv fn push_range(mut out: str, start: u64, end: u64) {
+    out.push(" ")
+    std.text.push_u64(mut out, start)
+    out.push("..")
+    std.text.push_u64(mut out, end)
+}
+
+/// Append the text in quotes, with quotes, backslashes and control
+/// characters escaped.
+pub fn push_escaped(mut out: str, text: str) {
+    out.push("\"")
+    // Everything escaped is ASCII, so the runs in between are valid UTF-8.
+    let run: u64 = 0
+    let len = text.len()
+    for i in 0..len {
+        let b = text.byte(i)
+        if b >= 0x20 && b != 0x7f && b != '"' && b != '\\' { continue }
+        if i > run { out.push(text[run..i]) }
+        run = i + 1
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else {
+            out.push("\\x")
+            std.text.push_hex_u64(mut out, b.to_u64(), 2)
+        }
+    }
+    if len > run { out.push(text[run..len]) }
+    out.push("\"")
+}
