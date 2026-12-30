@@ -1,6 +1,0 @@
-# Generated files (see tools/regenerate.sh): collapsed in diffs on GitHub.
-syntax/kind.blood linguist-generated
-syntax/ucd.blood linguist-generated
-syntax/grapheme_data.blood linguist-generated
-syntax/parser_tests.blood linguist-generated
-oracle/Cargo.lock linguist-generated
